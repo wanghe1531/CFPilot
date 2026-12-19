@@ -380,7 +380,7 @@ function generateWindowsRes() {
   const winVer = (version.match(/^\d+\.\d+\.\d+/) ?? ['0.0.0'])[0]
   const args = [
     'simply',
-    '--icon', 'app.ico',
+    '--icon', meshVariant ? 'app-mesh.ico' : 'app.ico',
     '--product-name', 'CFPilot',
     '--file-description', 'CFPilot 部署与网络维护' + meshSuffix,
     '--copyright', 'Copyright © CFPilot Contributors',
@@ -390,7 +390,7 @@ function generateWindowsRes() {
     '--manifest', 'gui',
     '--out', join(pkgDir, WINRES_OUT),
   ]
-  // 工作目录是 desktop/build：app.ico 由 gen-desktop-icons.mjs 生成在这里
+  // 工作目录是 desktop/build：app.ico / app-mesh.ico 由 gen-desktop-icons.mjs 生成在这里
   const cwd = join(desktopDir, 'build')
 
   const local = findWinres()
@@ -510,6 +510,7 @@ for (const t of picked) {
         CGO_ENABLED: t.cgo ? '1' : '0',
         GOOS: t.goos,
         GOARCH: t.goarch,
+        ...(t.goos === 'darwin' ? { MACOSX_DEPLOYMENT_TARGET: macosMin } : {}),
       },
     }
   )

@@ -196,6 +196,7 @@
 
   const post = (path, body) => call('POST', path, body === undefined ? {} : body)
   const get = (path) => call('GET', path)
+  const del = (path) => call('DELETE', path)
 
   /* ------------------------------------------------------------------ */
   /* SSE 事件总线                                                        */
@@ -380,6 +381,14 @@
       return post('/api/deploy/check', { kvNamespaceId: kvNamespaceId || '' })
     },
 
+    // 可指定 / 回滚的内核版本（只读，不部署）。
+    //
+    // 浏览器与容器外壳没有这个方法，界面必须 feature-detect ——
+    // 所以这里是可选的（?），与 globals.d.ts 的声明一致。
+    listKernelVersions: function () {
+      return get('/api/deploy/kernels')
+    },
+
     // 读取清单里保存的面板凭据（面板地址 / 密码 / UUID / WS 路径）。
     //
     // 云端环境变量是加密的，所以这是用户拿回面板密码的唯一途径。
@@ -418,6 +427,31 @@
       // 原样透传会让 `result.saved` 是 undefined，界面无法判断成功。
       return post('/api/cred/save', input || {}).then(function () {
         return { saved: true }
+      })
+    },
+
+    // 修改已部署实例的面板登录密码。
+    //
+    // 云端密码在 Pages 加密环境变量里，后端会跑一次更新部署；这里只返回
+    // { started:true }。失败（含「已有部署在跑」）由 post() 抛异常，界面 catch。
+    changePanelPassword: function (panelPassword, kvNamespaceId) {
+      return post('/api/panel/password', {
+        panelPassword: String(panelPassword == null ? '' : panelPassword),
+        kvNamespaceId: String(kvNamespaceId == null ? '' : kvNamespaceId),
+      })
+    },
+
+    // 面板请求代理：回填 / 面板登录访问控制面域名时用。
+    // 留空 = 自动（环境变量 → 系统代理 → 直连），由后端解析并回报 effective。
+    getPanelProxy: function () {
+      return get('/api/panel-proxy').catch(function (err) {
+        return { ok: false, error: err && err.message ? err.message : String(err) }
+      })
+    },
+
+    savePanelProxy: function (proxy) {
+      return post('/api/panel-proxy', { proxy: String(proxy == null ? '' : proxy) }).catch(function (err) {
+        return { ok: false, error: err && err.message ? err.message : String(err) }
       })
     },
 
@@ -550,7 +584,9 @@
           settled = true
           unsub()
           clearTimeout(timer)
-          if (payload && payload.ok === false) {
+          // 用户主动停止不算失败：界面要显示「已停止」而不是报错，
+          // 所以带 canceled 标记的 payload 走 resolve。
+          if (payload && payload.ok === false && !payload.canceled) {
             reject(new Error((payload && payload.error) || '优选失败'))
           } else {
             resolve(payload)
@@ -565,7 +601,14 @@
           reject(new Error('优选超时（超过 10 分钟未返回结果）'))
         }, 10 * 60 * 1000)
 
-        post('/api/scan/run', params || {}).catch(function (err) {
+        post('/api/scan/run', params || {}).then(function (res) {
+          // 还没开始探针就被取消（例如正在拉清单）：不会再有 scan-result。
+          if (settled || !res || !res.canceled) return
+          settled = true
+          unsub()
+          clearTimeout(timer)
+          resolve(res)
+        }).catch(function (err) {
           if (settled) return
           settled = true
           unsub()
@@ -648,6 +691,9 @@
               // 后端给的是中文 source（"自定义域名" / "pages.dev 子域名"），
               // 界面比的是 'custom' / 'pages'
               source: String(r.source || '').indexOf('自定义') >= 0 ? 'custom' : 'pages',
+              // warning：识别到的不是最优域名时的说明（项目没绑自定义域名 /
+              // 读不到项目绑定）。带它界面才能解释「我明明绑了域名」。
+              warning: (r && r.warning) || '',
             }
           }
           return { ok: false, error: (r && r.error) || '未能识别数据面域名' }
@@ -743,6 +789,18 @@
     // 写入面板 ProxyIP 池：incremental 增量 / overwrite 覆盖
     pushRelayResults: function (ips, mode) {
       return post('/api/relay/push-results', { ips: ips || [], mode: mode || 'incremental' })
+    },
+
+    /* ---------------- 家宽出口优选（链式代理体检） ---------------- */
+
+    // 同步体检：单批上限 50 条，结果直接返回（不等 SSE）。
+    residentialProbe: function (lines, allowAny) {
+      return post('/api/residential/probe', { lines: lines || [], allowAny: !!allowAny })
+    },
+
+    // 写入面板链式代理（proxyIp）：incremental 增量 / overwrite 覆盖，上限 20 条。
+    pushResidentialResults: function (ips, mode) {
+      return post('/api/residential/push-results', { ips: ips || [], mode: mode || 'incremental' })
     },
 
     onRelayResult: function (cb) {
@@ -1350,7 +1408,7 @@
   /* ------------------------------------------------------------------ */
   /**
    * 把 #nav 移进标题横幅（logo 那一行），释放约 50px 纵向空间。
-   * 页签扁平化：背景与页面一致、之间用分隔线、激活时只高亮文字+下划线。
+   * 页签保留原生 segmented control 观感：底槽 + 凸起的选中段。
    * 只改桌面适配层，packages/ui 保持不动（面板 UI 不受影响）。
    */
   function applyFlatHeader() {
@@ -1362,15 +1420,13 @@
         var style = document.createElement('style')
         style.id = 'cfpilot-desktop-flat'
         style.textContent =
-          'header.top{display:flex;align-items:center;gap:14px;padding:8px 20px}' +
-          'header.top .brand .sub{margin-top:1px}' +
-          'header.top nav.tabs{background:transparent;border:none;border-radius:0;padding:0;margin:0;width:auto;max-width:none;flex:1 1 auto;justify-content:flex-start;gap:0;flex-wrap:nowrap}' +
-          'header.top nav.tabs button{flex:0 0 auto;min-width:0;padding:8px 13px;border-radius:0;position:relative;background:transparent}' +
-          'header.top nav.tabs button+button{border-left:1px solid var(--border)}' +
+          'header.top{display:flex;align-items:center;gap:var(--space-4);padding:var(--space-2) var(--space-5)}' +
+          'header.top .brand .sub{margin-top:0}' +
+          'header.top nav.tabs{background:var(--bg-nav);border:1px solid var(--border);border-radius:var(--radius-md);padding:2px;margin:0;width:auto;max-width:none;flex:0 1 auto;justify-content:flex-start;gap:2px;flex-wrap:nowrap}' +
+          'header.top nav.tabs button{flex:0 0 auto;min-width:0;padding:var(--space-1) var(--space-3);border-radius:var(--radius-sm);position:relative;background:transparent}' +
           'header.top nav.tabs button:hover{background:var(--bg-hover);color:var(--text-main)}' +
-          'header.top nav.tabs button.active{background:transparent;color:var(--accent);font-weight:600;box-shadow:none}' +
-          'header.top nav.tabs button.active::after{content:"";position:absolute;left:10px;right:10px;bottom:0;height:2px;background:var(--accent);border-radius:2px 2px 0 0}' +
-          '@media(max-width:980px){header.top{flex-wrap:wrap;gap:8px 14px}header.top nav.tabs{order:10;flex:1 1 100%;overflow-x:auto;justify-content:flex-start}}' +
+          'header.top nav.tabs button.active{background:var(--bg-elevated);color:var(--text-main);font-weight:600;box-shadow:var(--shadow-sm)}' +
+          '@media(max-width:980px){header.top{flex-wrap:wrap;gap:var(--space-2) var(--space-4)}header.top nav.tabs{order:10;flex:1 1 100%;overflow-x:auto;justify-content:flex-start}}' +
           '@media(max-width:640px){header.top .brand .sub{display:none}}'
         document.head.appendChild(style)
       }

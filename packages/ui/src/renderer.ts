@@ -279,6 +279,20 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
      * 不回填的话，一个 Workers 实例被顺手更新一次就会被悄悄改成 Pages。
      */
     dataPlaneMode?: 'pages' | 'workers'
+    dataHost?: string
+    /** 节点域名解析结果（以平台真实绑定为准，含未生效状态） */
+    nodeHost?: string
+    nodeHostSource?: string
+    nodeHostWarning?: string
+    nodeHostState?: 'active' | 'initializing' | 'unbound' | 'unknown'
+    /** 控制面当前生效的域名（自定义域名优先，未绑定才回落 pages.dev） */
+    controlHost?: string
+    controlHostSource?: string
+    controlHostWarning?: string
+    controlCustomDomain?: string
+    panelCustomUrl?: string
+    /** 部署阶段：ready / domain-pending（域名等待确认） */
+    phase?: 'ready' | 'domain-pending'
     deployedAt?: string
     at?: string
   }
@@ -630,6 +644,10 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       const el = document.getElementById(id) as HTMLInputElement | null
       if (el) el.value = ''
     }
+    // 内核版本：回到「最新」。切账号时保留上一个账号选过的旧版本，
+    // 等于悄悄把新账号也钉在一个过期内核上。
+    const kernelSel = document.getElementById('deployKernelVersion') as HTMLSelectElement | null
+    if (kernelSel) kernelSel.value = ''
     // 数据面部署形态：回到默认（Pages），并允许「检查部署状态」按新账号的清单回填。
     dataPlaneTouched = false
     const planeRadio = document.querySelector(
@@ -641,6 +659,65 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     }
   }
 
+
+  /* ------------------------------------------------------------------ */
+  /* 部署页：内核版本下拉框（回滚 / 钉版本）                              */
+  /* ------------------------------------------------------------------ */
+
+  /** 内核版本列表是否已拉取过（避免每次展开都打接口）。 */
+  let kernelOptionsLoaded = false
+
+  /**
+   * 填充「内核版本」下拉框。
+   *
+   * 默认项 value 为空串 = 不指定版本（后端按「通道 → 包 Release → 内置」自动选版）。
+   * 可选版本来自后端只读接口；查不到就只留默认项 —— 绝不能因此挡住部署。
+   *
+   * 浏览器 / 容器外壳没有这个方法（feature-detect），同样只留默认项。
+   */
+  async function loadKernelOptions(force = false): Promise<void> {
+    if (kernelOptionsLoaded && !force) return
+    const sel = $sel('deployKernelVersion')
+    const listFn = window.cfpilot.listKernelVersions
+    if (typeof listFn !== 'function') {
+      kernelOptionsLoaded = true
+      return
+    }
+    const previous = sel.value
+    let versions: string[] = []
+    let current = ''
+    try {
+      const r = await listFn.call(window.cfpilot)
+      versions = Array.isArray(r?.versions) ? r.versions : []
+      current = r?.current ?? ''
+    } catch {
+      // 查询失败（离线 / 镜像都不通）只少一批可选项，不影响部署
+      versions = []
+    }
+    sel.innerHTML = ''
+    const latest = document.createElement('option')
+    latest.value = ''
+    latest.textContent = '最新（自动选版）'
+    sel.appendChild(latest)
+    for (const v of versions) {
+      // 后端返回的标签形如 k202612070814（内核）或 0.73.1（包 Release）
+      const opt = document.createElement('option')
+      opt.value = v
+      opt.textContent = v === current ? `${v}（本程序内置）` : v
+      sel.appendChild(opt)
+    }
+    // 保留用户原来的选择；那一版已经不在列表里也照留（后端仍会照认）
+    if (previous) {
+      if (!Array.from(sel.options).some((o) => o.value === previous)) {
+        const keep = document.createElement('option')
+        keep.value = previous
+        keep.textContent = previous
+        sel.appendChild(keep)
+      }
+      sel.value = previous
+    }
+    kernelOptionsLoaded = true
+  }
   /** 绑定账户管理相关事件 */
   /**
    * 运行状态卡片
@@ -965,14 +1042,30 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
 
     document.getElementById('btnSavePanelPw')!.addEventListener('click', async () => {
       if (isNewMode()) {
-        log('请先添加账户（粘贴 Token 并保存）再设置面板密码', 'warn')
+        log('请先添加账户（粘贴 Token 并保存）再修改面板密码', 'warn')
         return
       }
-      const pw = $('panelPassword').value
-      if (!pw.trim()) { log('请先填写新的面板密码', 'warn'); return }
-      await window.cfpilot.saveCredentials({ panelPassword: pw })
-      $('panelPassword').value = ''
-      log('面板密码已更新（下次部署生效）', 'ok')
+      const pw = $('panelPassword').value.trim()
+      if (!pw) { log('请先填写新的面板密码', 'warn'); return }
+      const kvId = $sel('kvSelect').value.trim()
+      if (!kvId) {
+        log('请先在上方选择已部署实例的 KV', 'warn')
+        return
+      }
+      const btn = document.getElementById('btnSavePanelPw') as HTMLButtonElement | null
+      if (btn) btn.disabled = true
+      try {
+        // 面板密码在 Pages 的加密环境变量里，KV 里的哈希由它派生，
+        // 因此只能靠一次更新部署写回；最终结果走 onDeployStatus。
+        await window.cfpilot.changePanelPassword(pw, kvId)
+        $('panelPassword').value = ''
+        log('⏳ 已开始更新面板密码：需要重新部署控制面，通常 1–3 分钟。期间面板可能短暂不可用。')
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e)
+        log('修改面板密码失败：' + msg, 'err')
+      } finally {
+        if (btn) btn.disabled = false
+      }
     })
   }
 
@@ -991,7 +1084,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     if (!box) return
     const icon = document.createElement('span')
     icon.className = 'ico'
-    icon.textContent = kind === 'ok' ? '✅' : kind === 'warn' ? '⚠️' : '⛔'
+    icon.innerHTML = '<svg class="icon" aria-hidden="true"><use href="#icon-' + (kind === 'ok' ? 'check-circle' : kind === 'warn' ? 'warning' : 'stop') + '"></use></svg>'
     // ⚠️ 类名不能叫 body —— 全局 .body 是应用布局的 flex 列，会把提示文字拆成一行一个
     const body = document.createElement('span')
     body.className = 'msg'
@@ -1311,8 +1404,14 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
    */
   function syncDataPlaneUI(): void {
     const mode = readDataPlane()
-    const field = document.getElementById('dataHostField')
-    if (field) field.style.display = mode === 'workers' ? 'block' : 'none'
+    const label = document.getElementById('dataHostLabel')
+    if (label) {
+      label.textContent = mode === 'workers' ? '节点域名（Workers 模式必填）' : '节点域名（Pages 模式可选）'
+    }
+    const input = document.getElementById('dataHost') as HTMLInputElement | null
+    if (input) {
+      input.placeholder = mode === 'workers' ? '必填，如 w1.example.com' : '可留空，如 w1.example.com'
+    }
   }
 
   /**
@@ -1340,6 +1439,19 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     }
     // 忙碌态结束不能无条件放开「开始部署」：自动判断且未检查状态时它必须保持置灰。
     if (!busy) syncDeployButton()
+  }
+
+  /**
+   * 「停止优选」按钮只在扫描期间出现。
+   *
+   * 从点击开始到收到 scan-result 都算扫描中 —— 后端在拉清单阶段也能被取消，
+   * 否则勾了几份慢清单时，用户在「取回清单」这一步没有出口。
+   */
+  function setScanRunningUI(running: boolean): void {
+    const stop = document.getElementById('btnStopScan') as HTMLButtonElement | null
+    if (!stop) return
+    stop.hidden = !running
+    if (running) stop.disabled = false
   }
 
   /**
@@ -1477,6 +1589,21 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         log('请先点击「检查部署状态」按钮判断部署操作选择', 'warn')
         return
       }
+
+      // Workers 模式必须填节点域名：workers.dev 生产域名会被 Cloudflare 阻断。
+      // ⚠️ 必须在建 KV / setBusy 之前拦下 —— 否则会留下一个没有清单的空实例。
+      const plane = readDataPlane()
+      const hostValue = $('dataHost').value.trim()
+      if (plane === 'workers' && !hostValue) {
+        log('Workers 模式必须填写自定义节点域名（workers.dev 生产域名会被 Cloudflare 阻断）', 'err')
+        const input = document.getElementById('dataHost') as HTMLInputElement | null
+        if (input) {
+          input.focus()
+          input.style.outline = '2px solid var(--danger, #e5484d)'
+          setTimeout(() => { input.style.outline = '' }, 2000)
+        }
+        return
+      }
       let kvId = select.value
       if (mode === 'fresh') {
         // 全新部署 = 再开一套实例：**忽略**「Cloudflare 凭据」页选中的 KV，
@@ -1536,6 +1663,12 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         log('已使用本次填写的新面板密码')
       }
 
+      // 内核版本：留空 = 自动选版；选了具体版本就不再自动选版（回滚语义）
+      const kernelVersion = $sel('deployKernelVersion').value.trim()
+      if (kernelVersion) {
+        log('使用指定内核版本：' + kernelVersion)
+      }
+
       try {
         const result = await window.cfpilot.runDeploy(
           {
@@ -1549,11 +1682,14 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
             wsPath: $('wsPath').value.trim(),
             // 数据面形态：始终发送当前选中值。
             // 后端只有在「与清单不一致」时才当成形态切换（并自动清理旧数据面）。
-            dataPlaneMode: readDataPlane(),
-            // 节点域名：只写进控制面 DATA_HOST，工具不绑定（要去 Worker 的「域」标签页自己加）
-            dataHost: $('dataHost').value.trim(),
+            dataPlaneMode: plane,
+            // 节点域名：两种模式都发送；Pages 可留空，Workers 必填。
+            // 后端会真实绑定并多轮确认，不再是「只写 DATA_HOST」。
+            dataHost: hostValue,
             // 本次部署要设的面板密码（留空 = 随机 / 沿用清单）
             panelPassword: deployPw,
+            // 指定内核版本（留空 = 自动选版）；浏览器 / 容器外壳后端会忽略它
+            kernelVersion,
           },
           kvId
         )
@@ -2127,7 +2263,112 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
 
   /** 入口优选结果表的当前排序（null = 默认：按下行速度降序；跳过测速时按 TLS 升序）。 */
   let scanSort: { key: ScanSortKey; dir: 1 | -1 } | null = null
-  type ScanSortKey = 'ip' | 'colo' | 'tls' | 'tcp' | 'speed'
+  type ScanSortKey = 'ip' | 'source' | 'colo' | 'tls' | 'tcp' | 'speed'
+
+  /** 来源选择的本地记忆键：只在「清单确实更快」时写入，避免每次都替用户做决定。 */
+  const SOURCE_PICK_KEY = 'cfpilot.scanSources.v1'
+
+  interface StoredSourcePick {
+    sample: boolean
+    list: string[]
+    listNames: string[]
+    custom: boolean
+  }
+
+  function loadStoredSourcePick(): StoredSourcePick | null {
+    try {
+      const raw = window.localStorage.getItem(SOURCE_PICK_KEY)
+      if (!raw) return null
+      const parsed = JSON.parse(raw) as Partial<StoredSourcePick> | null
+      if (!parsed) return null
+      return {
+        sample: parsed.sample !== false,
+        list: Array.isArray(parsed.list) ? parsed.list.filter((v): v is string => typeof v === 'string') : [],
+        listNames: Array.isArray(parsed.listNames)
+          ? parsed.listNames.filter((v): v is string => typeof v === 'string')
+          : [],
+        custom: parsed.custom === true,
+      }
+    } catch {
+      return null
+    }
+  }
+
+  function saveStoredSourcePick(pick: SourcePick): void {
+    try {
+      const data: StoredSourcePick = {
+        sample: pick.sample,
+        list: pick.list,
+        listNames: sourceListNames,
+        custom: pick.custom,
+      }
+      window.localStorage.setItem(SOURCE_PICK_KEY, JSON.stringify(data))
+    } catch {
+      /* 隐私模式下写不了：不影响本次优选 */
+    }
+  }
+
+  /**
+   * 来源对比面板。
+   *
+   * 只并列本次各来源的实测数字，不写评价句。三种形态：
+   *   · 本次只用了网段采样 → 给一个「用数据源清单再跑一次」的入口（一次性）
+   *   · 本次两种来源都跑了 → 两组均速并排，同机同参数，差别由数字自己说明
+   *   · 本次没测速 → 只并列通过数，不比速度
+   */
+  function renderSourceCompare(payload: { sourceSummaries?: ScanSourceSummary[]; skippedSpeed?: boolean }): void {
+    const box = document.getElementById('sourceCompare')
+    if (!box) return
+    const sums = (payload.sourceSummaries || []).filter((s) => s.count > 0)
+    if (sums.length === 0) {
+      box.hidden = true
+      box.innerHTML = ''
+      return
+    }
+    box.hidden = false
+    const speedOn = !payload.skippedSpeed
+    const items = sums.map((s) => {
+      const avg = speedOn ? s.avgSpeedMBps.toFixed(1) + ' MB/s' : s.passed + ' 个通过'
+      const sub = speedOn
+        ? '最快 ' + s.maxSpeedMBps.toFixed(1) + ' MB/s · 候选 ' + s.count + ' 个'
+        : '候选 ' + s.count + ' 个'
+      return (
+        '<div class="source-compare-item">' +
+        '<div class="label">' + escapeHtml(s.label) + '</div>' +
+        '<div class="value">' + avg + '</div>' +
+        '<div class="sub">' + escapeHtml(sub) + '</div>' +
+        '</div>'
+      )
+    })
+
+    // 只有网段采样一组、且没试过清单：留一个再跑一次的入口，不弹窗、不打断
+    const onlySample = sums.length === 1 && sums[0].label === '网段采样'
+    let foot = ''
+    if (onlySample) {
+      foot =
+        '<div class="source-compare-foot">' +
+        '<button class="btn btn-ghost" id="btnCompareWithList" type="button" ' +
+        'title="用同一套域名、路径、测速参数，追加一份数据源清单再跑一遍，两组结果并排对比。">' +
+        '用数据源清单再跑一次</button>' +
+        '<span class="tip" style="margin:0">本次 ' + sums[0].passed + ' 个通过，均速 ' +
+        (speedOn ? sums[0].avgSpeedMBps.toFixed(1) + ' MB/s' : '未测') + '</span>' +
+        '</div>'
+    } else if (sums.length > 1) {
+      // 两组数字来自同一次优选、同一套测速参数：写明口径，免得被当成两次不同条件下的结果
+      foot = '<div class="source-compare-foot"><span class="tip" style="margin:0">同一次优选内测得</span></div>'
+    }
+    box.innerHTML = items.join('') + foot
+
+    const btn = document.getElementById('btnCompareWithList')
+    if (btn) {
+      btn.addEventListener('click', () => {
+        // 先在弹窗里挑一份清单，选完立刻按当前表单参数再跑一次
+        pendingRerunAfterPick = true
+        if (openSourcePickerForCompare) openSourcePickerForCompare()
+        else log('请点「数据源清单」胶囊选择来源', 'warn')
+      })
+    }
+  }
 
   function renderScanResult(payload: {
     entries: Array<{
@@ -2140,10 +2381,14 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       speed: number
       tcpMs?: number
       peakSpeed?: number
+      /** 该候选的来源标签（网段采样 / 自定义列表 / 清单名）；旧记录没有 */
+      source?: string
     }>
     copyable: string
     sessionId?: string
     skippedSpeed?: boolean
+    /** 按来源分组的候选数与实测均速 */
+    sourceSummaries?: ScanSourceSummary[]
     /** 解析后的地址族（auto 已解析成 v4 或 both） */
     family?: string
     /** IPv6 环境预检结论；未涉及 v6 时为 null */
@@ -2171,6 +2416,8 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     const effectiveSort = scanSort ?? { key: (payload.skippedSpeed ? 'tls' : 'speed') as ScanSortKey, dir: (payload.skippedSpeed ? 1 : -1) as 1 | -1 }
     const scanComparators: Record<ScanSortKey, (a: typeof payload.entries[number], b: typeof payload.entries[number]) => number> = {
       ip: (a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }) || a.port - b.port,
+      // 按来源排序：同一来源的地址聚在一起，便于整体看某一份清单的表现
+      source: (a, b) => (a.source || '').localeCompare(b.source || '') || b.speed - a.speed,
       colo: (a, b) => (a.colo || '').localeCompare(b.colo || '') || b.speed - a.speed,
       tls: (a, b) => a.tlsMs - b.tlsMs,
       tcp: (a, b) => (a.tcpMs ?? a.latency) - (b.tcpMs ?? b.latency),
@@ -2213,13 +2460,16 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       // 旧记录没有 TCP 耗时，退回显示 101 延迟并说明。
       const hasTcp = typeof e.tcpMs === 'number' && e.tcpMs > 0
       const tcpText = hasTcp ? String(e.tcpMs) : String(e.latency)
-      const cells = [String(i + 1), e.ip + ':' + e.port, colo, tls, tcpText, speed]
+      // 来源列：这条候选来自网段采样，还是某份第三方清单。
+      // 两者并排出现在同一张表里，哪种来源更容易跑出好 IP 由用户自己读出来。
+      const sourceLabel = typeof e.source === 'string' && e.source ? e.source : '—'
+      const cells = [String(i + 1), e.ip + ':' + e.port, sourceLabel, colo, tls, tcpText, speed]
       for (const c of cells) {
         const td = document.createElement('td')
         td.textContent = c
         tr.appendChild(td)
       }
-      const tcpCell = tr.querySelectorAll('td')[4]
+      const tcpCell = tr.querySelectorAll('td')[5]
       if (tcpCell) {
         tcpCell.title = hasTcp
           ? `TCP 建连 ${e.tcpMs} ms · 101 握手 ${e.latency} ms`
@@ -2244,7 +2494,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       const reportRow = document.createElement('tr')
       reportRow.hidden = true
       const reportDetail = document.createElement('td')
-      reportDetail.colSpan = 7
+      reportDetail.colSpan = 8
       reportDetail.style.whiteSpace = 'normal'
       reportRow.appendChild(reportDetail)
       tbody.appendChild(reportRow)
@@ -2277,9 +2527,26 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       })
     })
     table.hidden = payload.entries.length === 0
-    // 表头也标明速度列是否有效
-    const speedHead = table.querySelectorAll('th')[5]
+    // 表头也标明速度列是否有效（「来源」插在第 3 列，速度是第 7 列）
+    const speedHead = table.querySelectorAll('th')[6]
     if (speedHead) speedHead.textContent = payload.skippedSpeed ? '下行(已跳过)' : '下行(MB/s)'
+
+    // 按来源分组的实测对比（勾了清单才会出现第二组）
+    renderSourceCompare(payload)
+    // 清单这组确实更快时记住这次选择，下次进页面直接沿用；
+    // 没跑出来时什么都不记，下一次仍从网段采样开始。
+    if (!payload.skippedSpeed) {
+      const sums = payload.sourceSummaries || []
+      const sampleGroup = sums.find((s) => s.label === '网段采样')
+      const listGroups = sums.filter((s) => s.label !== '网段采样' && s.label !== '自定义列表')
+      const bestList = listGroups.reduce<ScanSourceSummary | null>(
+        (best, s) => (best === null || s.avgSpeedMBps > best.avgSpeedMBps ? s : best),
+        null
+      )
+      if (bestList && sampleGroup && bestList.avgSpeedMBps > sampleGroup.avgSpeedMBps) {
+        saveStoredSourcePick(readSourcePick())
+      }
+    }
 
     //
     // 回填改为结果出来后手动触发，所以这里要把可复制格式保存下来，
@@ -3810,7 +4077,19 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       const probePath = probeInput.startsWith('/') ? probeInput : ''
       const speedUrl = probeInput && !probeInput.startsWith('/') ? probeInput : ''
 
+      const pick = readSourcePick()
+      if (!pick.sample && pick.list.length === 0 && !pick.custom) {
+        log('至少勾选一种候选来源', 'warn')
+        return
+      }
+      if (pick.custom && !candidateText().trim()) {
+        log('勾选了「自定义列表」，但地址列表是空的', 'warn')
+        return
+      }
+
       setBusy(true)
+      setScanRunningUI(true)
+      scanCancelShown = false
       // 开启门控：Go 版是异步扫描，之后几分钟的 SSE 日志都算这一次优选。
       scanProgressActive = true
       scanProgressPct = 0
@@ -3824,8 +4103,13 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
           probePath,
           probeTransport: (($('optProbeTransport') as unknown as HTMLSelectElement | null)?.value as 'ws' | 'xhttp' | 'both' | undefined) || 'ws',
           xhttpPath: ($('optXhttpPath') as unknown as HTMLInputElement | null)?.value.trim() || '/xhttp',
-          // 自定义候选：选「自定义列表」时跳过网段采样，直接用导入的 IP
-          candidates: sourceMode === 'custom' ? candidateText() : '',
+          // 候选来源：三项可同时生效，后端合并去重后统一测。
+          //   candidates    —— 自定义列表原文（没勾就不传）
+          //   mergedSources —— 选中的数据源清单，后端按 ID 拉取
+          //   sampleSources —— 即使给了 candidates 也追加网段采样
+          candidates: pick.custom ? candidateText() : '',
+          mergedSources: pick.list,
+          sampleSources: pick.sample,
           // 测速档位：two=短测粗筛+精确测速，one=仅精确测速，off=关
           skipSpeed: (($('optSpeedMode') as unknown as HTMLSelectElement | null)?.value ?? 'two') === 'off',
           sample: Number($('optSample').value) || 6556,
@@ -3853,6 +4137,12 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
           //   2. 用户不必理解令牌机制，看到结果再决定要不要回填
           noCallback: true,
         })
+        // 用户在这之前点了「停止」：拉清单阶段就被取消时没有 scan-result，
+        // 界面在这里收尾；扫描已开始时由 onScanResult 负责，不重复提示。
+        if (result.canceled) {
+          if (!scanCancelShown) showScanCanceled()
+          return
+        }
         // 同上：Go 版异步执行，`started` 阶段的响应里没有 ok 字段
         if (result.started) {
           updateScanProgress('扫描任务已启动')
@@ -3867,9 +4157,26 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
          $('scanOut').textContent = '优选异常'
       } finally {
         setBusy(false)
+        setScanRunningUI(false)
       }
     })
 
+    // 停止优选：先确认再取消。取消会中断探针，且本轮结果不保存 ——
+    // 确认句把后果写出来，不靠用户猜。
+    document.getElementById('btnStopScan')?.addEventListener('click', async () => {
+      if (!window.confirm('停止本次优选？已测出的结果不会保存。')) return
+      const stop = document.getElementById('btnStopScan') as HTMLButtonElement | null
+      if (stop) stop.disabled = true
+      $('scanOut').textContent = '正在停止…'
+      try {
+        const res = await window.cfpilot.cancelScan()
+        log('已请求停止优选：' + (res.note || '等待后端处理'), 'warn')
+      } catch (err) {
+        if (stop) stop.disabled = false
+        $('scanOut').textContent = '正在优选，请稍候…'
+        log('停止请求失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      }
+    })
 
     document.getElementById('btnCopyResult')!.addEventListener('click', () => {
       const text = $('scanOut').textContent ?? ''
@@ -5027,6 +5334,2078 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
   let sourceMode: 'default' | 'custom' = 'default'
   /** 反代体检「全通可取」的 IP（回填按钮用） */
   let relayPicked: string[] = []
+  /** 家宽体检通过的代理端点行（回填链式代理用） */
+  let residentialPicked: string[] = []
+
+  /** 最近一次盲中继部署结果（供「填入组网配置」跨页回填） */
+  let lastEdgeDeploy: { workerUrl?: string; wssEndpoint?: string; monitorToken?: string } | null = null
+  /** 组网页对端列表（本地编辑，导出配置时用） */
+  let meshPeers: Array<{ nodeId: string; addr: string; staticPub: string; virtualIp: string; name?: string }> = []
+  /** 拓扑动画引擎 */
+  let meshTopo: MeshTopology | null = null
+  /** 组网页当前是否可见：不可见时轮询照常，但不让拓扑引擎跑 rAF */
+  let meshPageActive = false
+  /** 拓扑脉冲与上一次计数（用于把真实流量画成“动起来的点”） */
+  let topoPulses: TopoPulse[] = []
+  let topoLastTx = 0
+  let topoLastRx = 0
+  /** 当前编辑的命名网络档案：create/edit/idle。idle 时配置卡隐藏。 */
+  let meshProfileMode: 'idle' | 'create' | 'edit' = 'idle'
+  let meshProfiles: Record<string, Record<string, unknown>> = {}
+  let meshActiveProfile = ''
+
+  /** 部署页二级页签：代理实例 / 盲中继云监测台 */
+  function bindDeploySubtabs(): void {
+    const nav = document.getElementById('deployTabs')
+    if (!nav) return
+    nav.addEventListener('click', (ev) => {
+      const btn = (ev.target as HTMLElement | null)?.closest(
+        'button[data-deploy-tab]'
+      ) as HTMLButtonElement | null
+      if (!btn) return
+      const next = btn.dataset.deployTab === 'edge' ? 'edge' : 'proxy'
+      for (const b of nav.querySelectorAll('button[data-deploy-tab]')) {
+        b.classList.toggle('active', (b as HTMLElement).dataset.deployTab === next)
+      }
+      const proxy = document.getElementById('proxyPanel')
+      const edge = document.getElementById('edgePanel')
+      if (proxy) proxy.hidden = next !== 'proxy'
+      if (edge) edge.hidden = next !== 'edge'
+      // 切到 edge 时懒加载 zone 列表（只读，不写 KV）
+      if (next === 'edge') void refreshEdgeZones()
+    })
+  }
+
+  async function refreshEdgeZones(): Promise<void> {
+    const sel = document.getElementById('edgeZone') as HTMLSelectElement | null
+    if (!sel) return
+    try {
+      const res = await window.cfpilot.listEdgeZones()
+      const zones = (res && res.zones) || []
+      sel.innerHTML =
+        '<option value="">— 不自动绑定（手动）/ 加载失败 —</option>' +
+        zones.map((z) => `<option value="${z.id}">${z.name}</option>`).join('')
+    } catch {
+      sel.innerHTML = '<option value="">— 域名列表加载失败，可手动绑定 —</option>'
+    }
+  }
+
+  /** 盲中继 / 云监测台部署表单 */
+  function bindEdge(): void {
+    const btn = $('btnEdgeDeploy')
+    if (!btn) return
+    $('btnEdgeRefreshZones')?.addEventListener('click', () => void refreshEdgeZones())
+
+    btn.addEventListener('click', async () => {
+      const domain = ($('edgeDomain')?.value || '').trim()
+      if (!domain) {
+        log('请填写盲中继域名', 'warn')
+        return
+      }
+      btn.setAttribute('disabled', 'true')
+      const out = $('edgeResult')
+      try {
+        const result = await window.cfpilot.deployEdgeRelay({
+          domain,
+          workerName: ($('edgeWorkerName')?.value || '').trim(),
+          dashboardProject: ($('edgeDashboardProject')?.value || '').trim(),
+          monitorPassword: ($('edgePassword')?.value || '').trim(),
+          monitorToken: ($('edgeMonitorToken')?.value || '').trim(),
+          zoneId:
+            ((document.getElementById('edgeZone') as HTMLSelectElement | null)?.value || '') ||
+            ($('edgeZoneId')?.value || '').trim(),
+          autoDns: ($('edgeAutoDns') as HTMLInputElement | null)?.checked !== false,
+          withDashboard: ($('edgeWithDashboard') as HTMLInputElement | null)?.checked !== false,
+          windowMs: ($('edgeWindowMs')?.value || '').trim(),
+          maxBytes: ($('edgeMaxBytes')?.value || '').trim(),
+          maxPackets: ($('edgeMaxPackets')?.value || '').trim(),
+          maxPeers: ($('edgeMaxPeers')?.value || '').trim(),
+        })
+        const text = [
+          `Worker：${result.workerName || ''}`,
+          `监测 API：${result.workerUrl || ''}`,
+          `WSS 端点：${result.wssEndpoint || ''}`,
+          `D1：${result.d1Name || ''} (${result.d1Uuid || ''})`,
+          `监测面板：${result.dashboardUrl || '未部署'}`,
+          `上报令牌：${result.monitorToken || ''}`,
+          `监测台密码：${result.monitorPassword || ''}`,
+        ].join('\n')
+        if (out) { out.textContent = text; out.hidden = false }
+        // 缓存部署结果，解锁「填入组网配置」按钮（跨页回填）
+        lastEdgeDeploy = {
+          workerUrl: result.workerUrl,
+          wssEndpoint: result.wssEndpoint,
+          monitorToken: result.monitorToken,
+        }
+        try {
+          localStorage.setItem('cfpilot-mesh-edge-deploy', JSON.stringify(lastEdgeDeploy))
+        } catch { /* 存储不可用不阻断 */ }
+        const fillBtn = $('btnFillMeshConfig') as HTMLButtonElement | null
+        if (fillBtn) fillBtn.disabled = false
+        log('盲中继 / 云监测台部署完成（结果见下方框，请立即保存令牌与密码）', 'ok')
+      } catch (err) {
+        log('盲中继部署失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      } finally {
+        btn.removeAttribute('disabled')
+      }
+    })
+
+    /* ---------------- 检测部署状态（只读，绝不部署） ---------------- */
+
+    const detectBtn = document.getElementById('btnEdgeDetect') as HTMLButtonElement | null
+    const detectRow = document.getElementById('edgeDetectRow')
+    const detectSel = document.getElementById('edgeInstancePick') as HTMLSelectElement | null
+    const detectHint = document.getElementById('edgeDetectHint')
+    let detected: CFPilotEdgeRelayInstance[] = []
+
+    /**
+     * 检测结果提示。
+     *
+     * 用 textContent + pre-line 而不是 innerHTML：实例名 / 域名来自云端数据，
+     * 拼 HTML 既多余又给注入留口子。
+     */
+    const setDetectHint = (text: string, level: 'info' | 'ok' | 'warn' | 'err' = 'info'): void => {
+      if (!detectHint) return
+      detectHint.textContent = text
+      detectHint.style.whiteSpace = 'pre-line'
+      detectHint.style.color =
+        level === 'ok' ? 'var(--ok)' : level === 'warn' ? 'var(--warn)' : level === 'err' ? 'var(--err)' : ''
+    }
+
+    /** 把一个实例回填进本页输入框（密码永不回填：只存哈希，读不出来）。 */
+    const applyEdgeInstance = (ins: CFPilotEdgeRelayInstance): void => {
+      const setVal = (id: string, v: string): void => {
+        const el = document.getElementById(id) as HTMLInputElement | null
+        if (el) el.value = v
+      }
+      setVal('edgeDomain', ins.domain || '')
+      setVal('edgeWorkerName', ins.workerName || '')
+      setVal('edgeDashboardProject', ins.dashboardProject || '')
+      if (ins.monitorToken) setVal('edgeMonitorToken', ins.monitorToken)
+      if (ins.limits.windowMs) setVal('edgeWindowMs', ins.limits.windowMs)
+      if (ins.limits.maxBytes) setVal('edgeMaxBytes', ins.limits.maxBytes)
+      if (ins.limits.maxPackets) setVal('edgeMaxPackets', ins.limits.maxPackets)
+      if (ins.limits.maxPeers) setVal('edgeMaxPeers', ins.limits.maxPeers)
+
+      // Zone：下拉里已经有这个 zone 就选中；否则写「手动 Zone ID」，
+      // 不然下拉的 value 设不进去，用户看到的还是「不自动绑定」。
+      const zoneSel = document.getElementById('edgeZone') as HTMLSelectElement | null
+      let zoneApplied = false
+      if (zoneSel && ins.zoneId) {
+        const has = Array.from(zoneSel.options).some((o) => o.value === ins.zoneId)
+        if (has) {
+          zoneSel.value = ins.zoneId
+          zoneApplied = true
+        }
+      }
+      setVal('edgeZoneId', zoneApplied ? '' : ins.zoneId || '')
+
+      const dashSwitch = document.getElementById('edgeWithDashboard') as HTMLInputElement | null
+      if (dashSwitch) dashSwitch.checked = !ins.dashboardReady
+
+      // 与部署成功后的行为对齐：解锁「填入组网配置」并缓存，供组网页一键带入。
+      lastEdgeDeploy = {
+        workerUrl: ins.workerUrl,
+        wssEndpoint: ins.wssEndpoint,
+        monitorToken: ins.monitorToken || '',
+      }
+      try {
+        localStorage.setItem('cfpilot-mesh-edge-deploy', JSON.stringify(lastEdgeDeploy))
+      } catch {
+        /* 存储不可用不阻断 */
+      }
+      const fillBtn = document.getElementById('btnFillMeshConfig') as HTMLButtonElement | null
+      if (fillBtn && ins.wssEndpoint) fillBtn.disabled = false
+
+      const lines: string[] = [
+        `已识别：${ins.workerName}${ins.domain ? ' · ' + ins.domain : ' · 未绑定自定义域名'}`,
+        `监测台：${ins.dashboardReady ? ins.dashboardUrl : '未部署 / 根路径不可用'} · D1：${ins.d1Name || '未找到'}`,
+        `上报令牌：${ins.monitorToken ? '已回填' : '不可读取（见下方提示）'}`,
+        `可达性：${ins.reachable ? '可达' : '本机不可达'} · 监测台密码：${
+          ins.passwordSet ? '已设置' : '未设置或未知'
+        }`,
+      ]
+      if (ins.zoneName) lines.push(`Zone：${ins.zoneName}`)
+      if (ins.warnings.length > 0) {
+        lines.push('提示：' + ins.warnings.join('；'))
+      }
+      lines.push('监测台密码只保存哈希，无法读取；需要重置请在监测台里改密。以上为只读检测，未触发任何部署。')
+      setDetectHint(lines.join('\n'), ins.warnings.length > 0 ? 'warn' : 'ok')
+    }
+
+    detectBtn?.addEventListener('click', async () => {
+      const el = detectBtn as HTMLButtonElement
+      if (typeof window.cfpilot.checkEdgeDeployment !== 'function') {
+        setDetectHint('当前外壳不支持检测部署状态，请用桌面版打开。', 'warn')
+        return
+      }
+      const domain = ($('edgeDomain')?.value || '').trim()
+      const workerName = ($('edgeWorkerName')?.value || '').trim()
+      el.disabled = true
+      setDetectHint('正在检测账号下已部署的盲中继实例（只读）…')
+      try {
+        const res = await window.cfpilot.checkEdgeDeployment!()
+        if (!res || res.ok === false) throw new Error(res?.error || '检测失败')
+        detected = res.instances || []
+        if (detected.length === 0) {
+          if (detectRow) detectRow.style.display = 'none'
+          setDetectHint(
+            '没有检测到盲中继实例：该账号下还没有部署，或 Token 缺少 Workers Scripts / Read 权限。',
+            'warn'
+          )
+          log('盲中继检测：该账号下没有实例', 'warn')
+          return
+        }
+        const picked = pickEdgeInstance(detected, { domain, workerName })
+        if (detectRow && detectSel) {
+          detectSel.innerHTML = detected
+            .map((ins, idx) => `<option value="${idx}">${escapeHtml(edgeInstanceLabel(ins))}</option>`)
+            .join('')
+          const pickedIdx = picked.instance ? detected.indexOf(picked.instance) : 0
+          detectSel.value = String(pickedIdx >= 0 ? pickedIdx : 0)
+          // 只有一个实例时不显示选择器（少一个无意义的控件）
+          detectRow.style.display = detected.length > 1 ? 'flex' : 'none'
+          detectSel.onchange = () => {
+            const idx = Number(detectSel.value)
+            const target = detected[Number.isFinite(idx) ? idx : 0]
+            if (target) applyEdgeInstance(target)
+          }
+        }
+        if (picked.instance) applyEdgeInstance(picked.instance)
+        if (res.deployInProgress) {
+          log('提示：检测时正好有部署在进行，结果可能稍旧', 'warn')
+        }
+        const accountNotes = (res.warnings || []).join('；')
+        if (accountNotes) log('盲中继检测提示：' + accountNotes, 'warn')
+        if (picked.ambiguous) {
+          log('检测到多个盲中继实例，已按第一个回填；可在下方下拉框切换', 'warn')
+        }
+        log(`盲中继检测完成：识别到 ${detected.length} 个实例`, 'ok')
+      } catch (err) {
+        setDetectHint('检测失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+        log('盲中继检测失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      } finally {
+        el.disabled = false
+      }
+    })
+  }
+
+  /** 组网页：拓扑动画 + 配置管理 + 从部署结果回填。 */
+  function bindMesh(): void {
+    type MeshTransition = 'starting' | 'stopping'
+    let meshRunning = false
+    let localTransition: MeshTransition | undefined
+    let serviceTransition: MeshTransition | undefined
+    let statusRequest = 0
+    let appliedStatusRequest = 0
+    const meshTransition = (): MeshTransition | undefined => localTransition ?? serviceTransition
+
+    const openMeshAdvanced = (): void => {
+      if (meshTransition()) return
+      const modal = document.getElementById('meshAdvancedModal')
+      if (modal) modal.hidden = false
+    }
+    const closeMeshAdvanced = (): void => {
+      const modal = document.getElementById('meshAdvancedModal')
+      if (modal) modal.hidden = true
+    }
+    const switchMeshSetupTab = (tab: 'create' | 'join'): void => {
+      const nav = document.getElementById('meshSetupTabs')
+      if (nav) {
+        for (const btn of nav.querySelectorAll<HTMLButtonElement>('button[data-setup-tab]')) {
+          const active = btn.dataset.setupTab === tab
+          btn.classList.toggle('active', active)
+          btn.setAttribute('aria-selected', active ? 'true' : 'false')
+        }
+      }
+      for (const pane of document.querySelectorAll<HTMLElement>('[data-setup-pane]')) {
+        pane.hidden = pane.dataset.setupPane !== tab
+      }
+    }
+
+    document.getElementById('btnMeshAdvanced')?.addEventListener('click', openMeshAdvanced)
+    document.getElementById('btnMeshAdvancedClose')?.addEventListener('click', closeMeshAdvanced)
+    document.getElementById('meshAdvancedModal')?.addEventListener('click', (event) => {
+      if (event.target === event.currentTarget) closeMeshAdvanced()
+    })
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') closeMeshAdvanced()
+    })
+    document.getElementById('meshSetupTabs')?.addEventListener('click', (event) => {
+      const btn = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-setup-tab]')
+      if (!btn) return
+      switchMeshSetupTab(btn.dataset.setupTab === 'join' ? 'join' : 'create')
+    })
+
+    const canvas = document.getElementById('topoCanvas') as HTMLCanvasElement | null
+    if (canvas) {
+      try {
+        meshTopo = new MeshTopology(canvas)
+        // 先放一个本地节点占位：up=false（还没启动），引擎会画空态雷达场景。
+        const selfId = ($('meshNodeId')?.value || '').trim() || 'local'
+        const nodes: TopoNode[] = [{
+          id: selfId, label: '本机',
+          vip: ($('meshVirtualIp')?.value || '').trim(),
+          connType: 'self', up: false,
+        }]
+        meshTopo.setData(nodes, [], { running: false, autoStart: false })
+        // 空态浮层改由 engine 的 phase 驱动（未启动 / 等待对端 / 有对端），
+        // 不再在这里硬隐藏 —— 以前提前 display:none 正是「一片空白」的成因之一。
+        onMeshPageShow = () => {
+          meshPageActive = true
+          meshTopo?.refresh()
+          meshTopo?.start()
+          void refreshRelayIpPick()
+        }
+        onMeshPageHide = () => {
+          meshPageActive = false
+          meshTopo?.stop()
+        }
+
+        // 空态不再放第二套启动按钮：主操作只保留顶部状态条与右侧流程。
+        document.getElementById('topoBadge')?.addEventListener('click', (event) => {
+          event.stopPropagation()
+          const list = document.getElementById('topoIpList')
+          if (list) list.hidden = !list.hidden
+        })
+        document.addEventListener('click', (event) => {
+          const list = document.getElementById('topoIpList')
+          const badge = document.getElementById('topoBadge')
+          if (!list || !badge || list.hidden) return
+          const target = event.target as Node | null
+          if (target && !list.contains(target) && !badge.contains(target)) list.hidden = true
+        })
+      } catch (err) {
+        log('拓扑动画初始化失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
+      }
+    }
+
+    // 自动加载本机身份（NodeId / 隧道公钥由本地密钥派生，用户无需填写）
+    void (async () => {
+      // 普通版没有 /api/mesh/identity：跳过，避免启动时刷一条 404。
+      if (!(await meshVariantReady)) return
+      try {
+        // 把已保存的对端 ID 带上，服务端检测到 ID 冲突（克隆密钥）会自动重生本机身份
+        const peerIds = meshPeers.map(p => p.nodeId).filter(Boolean).join(',')
+        const resp = await fetch('/api/mesh/identity' + (peerIds ? '?peerIds=' + encodeURIComponent(peerIds) : ''))
+        const data = await resp.json().catch(() => ({}))
+        if (resp.ok && data.nodeId) {
+          const el = $('meshNodeId')
+          if (el) el.value = data.nodeId
+          localStorage.setItem('cfpilot-mesh-node-id', data.nodeId)
+          if (data.tunnelPub) localStorage.setItem('cfpilot-mesh-tunnel-pub', data.tunnelPub)
+          if (data.tunnelPrivate) localStorage.setItem('cfpilot-mesh-tunnel-priv', data.tunnelPrivate) // base64，直接对接 Go []byte
+          if (data.identitySeed) localStorage.setItem('cfpilot-mesh-identity-seed', data.identitySeed)
+        }
+      } catch { /* 身份加载失败不阻断其它配置 */ }
+    })()
+
+    // 生成邀请链接：meshd 登记会话；有效期可选 2h / 24h / 永久，界面不缓存链接。
+    $('btnMeshMakeInvite')?.addEventListener('click', async () => {
+      if (meshTransition()) return
+      if (!meshRunning) {
+        log('请先启动组网，再生成邀请链接。', 'warn')
+        return
+      }
+      // 邀请必须与**正在运行的网络**一致：不能拿表单里未保存的草稿重新生成密钥，
+      // 否则对方拿到的 PSK 与当前节点不同，握手会一直失败。
+      const active = meshActiveProfile ? meshProfiles[meshActiveProfile] : undefined
+      const activeNetwork = String(active?.networkName || '').trim()
+      const activePsk = String(active?.psk || '')
+      const activeVip = String(active?.virtualIp || '').trim()
+      if (!active || !activeNetwork || !activePsk || !activeVip) {
+        log('当前网络参数不完整，请打开高级设置保存后再生成邀请。', 'warn')
+        return
+      }
+      let defaults: ReturnType<typeof createMeshInviteDefaults>
+      try {
+        defaults = createMeshInviteDefaults({
+          networkName: activeNetwork,
+          psk: activePsk,
+          virtualIp: activeVip,
+        })
+      } catch (err) {
+        log(err instanceof Error ? err.message : String(err), 'warn')
+        return
+      }
+      const setInput = (id: string, value: string): void => {
+        const input = $(id)
+        if (input) input.value = value
+      }
+      setInput('meshNetwork', defaults.networkName)
+      setInput('meshPsk', defaults.psk)
+      setInput('meshVirtualIp', defaults.virtualIp)
+      let nodeId = ($('meshNodeId')?.value || '').trim()
+      let tunnelPub = localStorage.getItem('cfpilot-mesh-tunnel-pub') || ''
+      if (!nodeId || !tunnelPub) {
+        try {
+          const identityResp = await fetch('/api/mesh/identity')
+          const identity = await identityResp.json().catch(() => ({}))
+          if (!identityResp.ok || !identity.nodeId || !identity.tunnelPub) {
+            throw new Error(identity.error || `HTTP ${identityResp.status}`)
+          }
+          nodeId = identity.nodeId
+          tunnelPub = identity.tunnelPub
+          setInput('meshNodeId', nodeId)
+          localStorage.setItem('cfpilot-mesh-node-id', nodeId)
+          localStorage.setItem('cfpilot-mesh-tunnel-pub', tunnelPub)
+          if (identity.tunnelPrivate) localStorage.setItem('cfpilot-mesh-tunnel-priv', identity.tunnelPrivate)
+          if (identity.identitySeed) localStorage.setItem('cfpilot-mesh-identity-seed', identity.identitySeed)
+        } catch (err) {
+          log('读取本机组网身份失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+          return
+        }
+      }
+      const ttlValue = Number(($('meshInviteTtl')?.value || '2').trim())
+      const hours = Number.isFinite(ttlValue) ? ttlValue : 2
+      const ttlSeconds = hours === 0 ? 0 : Math.round(hours * 3600)
+      const activeRelayServers = Array.isArray(active.relayServers)
+        ? (active.relayServers as Array<Record<string, unknown>>)
+          .map((relay) => ({
+            nodeId: String(relay.nodeId ?? relay.NodeID ?? '').trim(),
+            addr: String(relay.addr ?? relay.Addr ?? '').trim(),
+            token: String(relay.token ?? relay.Token ?? '').trim(),
+            blind: relay.blind === true || relay.Blind === true,
+          }))
+          .filter((relay) => relay.nodeId && relay.addr)
+        : []
+      const payload = {
+        network: defaults.networkName,
+        psk: defaults.psk,
+        // 运行中的 meshd 会用 status.Listen 覆盖这里；保留字段只为兼容旧入口。
+        addr: String(active.listen || '').trim() || '0.0.0.0:52018',
+        node_id: nodeId,
+        tunnel_pub: tunnelPub,
+        virtual_ip: defaults.virtualIp,
+        suggested: defaults.suggestedIp,
+        monitoring_endpoint: String(active.monitoringEndpoint || '').trim(),
+        monitoring_token: String(active.monitoringToken || '').trim(),
+        monitoring_interval_ms: Math.max(5, Number(active.monitoringIntervalMs || 30000) / 1000) * 1000,
+        alias: String(active.monitoringAlias || '').trim(),
+        monitor_alias: String(active.monitoringAlias || '').trim(),
+        relay_domain: String(active.relayDomain || '').trim(),
+        relay_room: String(active.relayRoom || '').trim(),
+        relay_connect_ip: String(active.relayConnectIp || '').trim(),
+        relay_servers: activeRelayServers,
+      }
+      const btn = $('btnMeshMakeInvite') as HTMLButtonElement | null
+      if (btn) btn.disabled = true
+      try {
+        const data = await window.cfpilot.meshInviteCreate(payload, ttlSeconds)
+        const out = document.getElementById('meshInviteOut') as HTMLTextAreaElement | null
+        if (out) out.value = data.uri
+        if (data.warning) put('meshInviteWarning', data.warning)
+        log(hours === 0 ? '邀请链接已生成，永久有效。' : '邀请链接已生成，' + hours + ' 小时内有效。', 'ok')
+        await refreshMeshInvites()
+      } catch (err) {
+        log('生成邀请链接失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      } finally {
+        if (btn) btn.disabled = false
+      }
+    })
+
+
+    // 填入组网配置（来自盲中继部署结果）
+    $('btnFillMeshConfig')?.addEventListener('click', () => {
+      if (meshTransition()) {
+        log('请等待当前组网操作完成。', 'warn')
+        return
+      }
+      if (!lastEdgeDeploy) {
+        log('请先部署盲中继，再填入组网配置', 'warn')
+        return
+      }
+      const url = (lastEdgeDeploy.wssEndpoint || lastEdgeDeploy.workerUrl || '').trim()
+      // wss://<domain>/mesh/<hash>?peer_id=... → 只提取盲中继域名；房间由后端派生。
+      try {
+        const u = new URL(url.replace(/^wss:/, 'https:'))
+        const domain = u.hostname
+        if (!domain) throw new Error('缺少盲中继域名')
+        switchPage('mesh')
+        const active = meshActiveProfile
+        if (active && meshProfiles[active]) {
+          applyMeshSaved(meshProfiles[active])
+          showMeshConfig('edit', active)
+        } else {
+          clearMeshConfigForm()
+          showMeshConfig('create', '')
+        }
+        const relayDomain = $('meshRelayDomain')
+        const room = $('meshRelayRoom')
+        if (room && relayDomain?.value !== domain) room.value = ''
+        if (relayDomain) relayDomain.value = domain
+        const pw = lastEdgeDeploy.monitorToken
+        // 云监测台上报：部署结果里就有 Worker 地址与 MONITOR_TOKEN，直接回填
+        if (lastEdgeDeploy.workerUrl) {
+          const el = $('meshMonitorEndpoint'); if (el && !el.value) el.value = lastEdgeDeploy.workerUrl
+        }
+        if (pw) { const el = $('meshMonitorToken'); if (el && !el.value) el.value = pw }
+        log(`已填入盲中继域名：${domain}；房间由网络名与 PSK 自动确定`, 'ok')
+      } catch {
+        log('解析 WSS 地址失败，请手动填写', 'warn')
+      }
+    })
+
+    // 添加对端
+    $('btnAddPeer')?.addEventListener('click', () => {
+      const nodeId = ($('peerNodeId')?.value || '').trim()
+      const addr = ($('peerAddr')?.value || '').trim()
+      const pub = ($('peerPub')?.value || '').trim()
+      const vip = ($('peerVip')?.value || '').trim()
+      if (!nodeId || !addr || pub.length !== 64) {
+        log('对端需填写 ID、地址与 64 hex 静态公钥', 'warn')
+        return
+      }
+      // 网段校验：TUN 固定配 /24，且不会给对端加 /32 主机路由 ——
+      // 两端虚拟 IP 不在同一个 /24 时，内核不会把包送进隧道（默认经真实网卡出去），
+      // 表现为「握手成功但互 ping 不通」。这里只提示，不阻止（同机双节点+手工路由是例外）。
+      const selfVip = ($('meshVirtualIp')?.value || '').trim()
+      const subnetOf = (s: string): string | null => {
+        const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s)
+        if (!m) return null
+        const heads = [Number(m[1]), Number(m[2]), Number(m[3])]
+        if (heads.some((n) => n > 255) || Number(m[4]) > 255) return null
+        return heads.join('.')
+      }
+      const selfSubnet = subnetOf(selfVip)
+      const peerSubnet = subnetOf(vip)
+      if (selfSubnet && peerSubnet && selfSubnet !== peerSubnet) {
+        log(
+          `⚠ 对端虚拟 IP 与本节点不在同一 /24 网段（本机 ${selfSubnet}.x，对端 ${peerSubnet}.x）：` +
+            '两端默认无法互通，请改成同一网段、只改最后一段',
+          'warn'
+        )
+      }
+      // 字段名对齐 Go 的 mesh.PeerConfig（JSON 解码按字段名匹配）
+      meshPeers.push({ nodeId, addr, staticPub: pub, virtualIp: vip })
+      renderMeshPeers()
+      $('peerNodeId')!.value = ''; $('peerAddr')!.value = ''; $('peerPub')!.value = ''; $('peerVip')!.value = ''
+      log('已添加对端', 'ok')
+    })
+
+    const applyMeshButtons = (): void => {
+      const transition = meshTransition()
+      const busy = Boolean(transition)
+      const setDisabled = (id: string, disabled: boolean): void => {
+        const el = document.getElementById(id) as HTMLButtonElement | HTMLSelectElement | null
+        if (el) el.disabled = disabled
+      }
+      const start = $('btnMeshStart') as HTMLButtonElement | null
+      if (start) {
+        start.textContent = transition === 'starting' ? '正在启动…' : transition === 'stopping' ? '正在停止…' : meshRunning ? '重启组网' : '启动组网'
+        start.disabled = busy || (!meshRunning && !meshActiveProfile)
+      }
+      setDisabled('btnMeshStop', busy || !meshRunning)
+      setDisabled('btnMeshAdvanced', busy)
+      setDisabled('btnMeshInfo', busy || !meshActiveProfile)
+      setDisabled('btnMeshReset', busy)
+      setDisabled('btnMeshSave', busy)
+      setDisabled('btnMeshProfileCreate', busy || meshRunning)
+      setDisabled('btnMeshProfileEdit', busy || !meshActiveProfile)
+      setDisabled('btnMeshProfileDelete', busy || !meshActiveProfile || meshRunning)
+      setDisabled('meshProfileSelect', busy || meshRunning)
+      setDisabled('btnMeshMakeInvite', busy || !meshRunning)
+      setDisabled('btnMeshCreateStart', busy || meshRunning)
+      setDisabled('btnMeshJoinStart', busy || meshRunning)
+      setDisabled('btnMeshCopyInvite', busy)
+    }
+
+    const beginMeshAction = (transition: MeshTransition): boolean => {
+      if (meshTransition()) return false
+      localTransition = transition
+      applyMeshButtons()
+      return true
+    }
+
+    const finishMeshAction = (): void => {
+      localTransition = undefined
+      appliedStatusRequest = statusRequest
+      applyMeshButtons()
+      void refreshMeshStatus()
+    }
+
+    const requestMeshStop = async (): Promise<boolean> => {
+      try {
+        const resp = await fetch('/api/mesh/stop', { method: 'POST', credentials: 'same-origin' })
+        const data = await resp.json().catch(() => ({}))
+        if (!resp.ok || data.ok === false) {
+          log(data.error || `停止失败：HTTP ${resp.status}`, resp.status === 409 ? 'warn' : 'err')
+          return false
+        }
+        serviceTransition = undefined
+        meshRunning = false
+        return true
+      } catch (err) {
+        log('停止失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+        return false
+      }
+    }
+
+    const saveMeshProfileOnService = async (name: string, config: Record<string, unknown>): Promise<void> => {
+      if (!(await meshVariantReady)) return
+      await window.cfpilot.meshProfileSave(name, config)
+    }
+
+    const meshRelayServerOf = (cfg: Record<string, unknown>): Record<string, unknown> => {
+      const list = Array.isArray(cfg.relayServers) ? cfg.relayServers : []
+      const first = list[0]
+      return first && typeof first === 'object' ? first as Record<string, unknown> : {}
+    }
+
+    const meshHasRelay = (cfg: Record<string, unknown>): boolean => {
+      if (String(cfg.relayDomain ?? cfg.RelayDomain ?? '').trim()) return true
+      const server = meshRelayServerOf(cfg)
+      return Boolean(String(server.addr ?? server.Addr ?? '').trim())
+    }
+
+    const confirmMeshRelayStart = (cfg: Record<string, unknown>): boolean => {
+      if (meshHasRelay(cfg)) return true
+      return window.confirm(
+        '当前没有配置任何中继。\n\n' +
+        '没有中继时，只有同一局域网，或双方都有公网可达地址，才能直连；' +
+        '跨 NAT / 跨运营商的设备大概率一直握手失败。\n\n' +
+        '建议先在「高级设置」填写 CF 盲中继域名，或服务器中继（节点 ID + 地址）。\n\n' +
+        '仍要仅直连启动吗？'
+      )
+    }
+
+    // 表单里只填了一半的中继要直接拦住，不能静默丢弃后当成「仅直连」启动。
+    const meshRelayInputError = (): string | null => {
+      const id = ($('meshRelayServerId') as HTMLInputElement | null)?.value.trim() || ''
+      const addr = ($('meshRelayServerAddr') as HTMLInputElement | null)?.value.trim() || ''
+      const token = ($('meshRelayServerToken') as HTMLInputElement | null)?.value.trim() || ''
+      const mode = (document.getElementById('meshRelayServerMode') as HTMLSelectElement | null)?.value || 'token'
+      if (!id && !addr) return null
+      if (!id) return '服务器中继缺少「中继节点 ID」；要使用云服务器中继，节点 ID 和地址必须同时填写。'
+      if (!addr) return '服务器中继缺少「中继地址（IP:端口）」；要使用云服务器中继，节点 ID 和地址必须同时填写。'
+      if (mode === 'token' && !token) return '当前是令牌中继模式，但「中继准入令牌」为空。请补全令牌，或把模式改成零知识盲中继。'
+      return null
+    }
+
+    const validateMeshRelayInputs = (): boolean => {
+      const error = meshRelayInputError()
+      if (!error) return true
+      log(error, 'warn')
+      window.alert(error)
+      return false
+    }
+
+    const startMeshWithConfig = async (profileName: string, config: Record<string, unknown>, options: { restart?: boolean; showInfo?: boolean } = {}): Promise<boolean> => {
+      if (!profileName) {
+        log('请先创建或选择一个网络。', 'warn')
+        return false
+      }
+      if (!confirmMeshRelayStart(config)) {
+        log('已取消启动。请先在「高级设置」配置至少一种中继，或再次启动并确认仅直连。', 'warn')
+        return false
+      }
+      if (!beginMeshAction('starting')) return false
+      try {
+        const cfg = { ...config }
+        const peerIds = (cfg.peers as Array<{ nodeId?: string }> || []).map(p => p.nodeId || '').filter(Boolean).join(',')
+        const idResp = await fetch('/api/mesh/identity' + (peerIds ? '?peerIds=' + encodeURIComponent(peerIds) : ''))
+        if (idResp.ok) {
+          const idData = await idResp.json().catch(() => ({}))
+          if (idData.nodeId) {
+            cfg.nodeId = idData.nodeId
+            const el = $('meshNodeId')
+            if (el) el.value = idData.nodeId
+            localStorage.setItem('cfpilot-mesh-node-id', idData.nodeId)
+          }
+          if (idData.tunnelPub) localStorage.setItem('cfpilot-mesh-tunnel-pub', idData.tunnelPub)
+          if (idData.tunnelPrivate) { cfg.tunnelPrivate = idData.tunnelPrivate; localStorage.setItem('cfpilot-mesh-tunnel-priv', idData.tunnelPrivate) }
+          if (idData.identitySeed) { cfg.identitySeed = idData.identitySeed; localStorage.setItem('cfpilot-mesh-identity-seed', idData.identitySeed) }
+        }
+        const resp = await fetch('/api/mesh/start', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin',
+          body: JSON.stringify(cfg),
+        })
+        const data = await resp.json().catch(() => ({}))
+        if (!resp.ok || data.ok === false) {
+          if (resp.status === 409) {
+            log(data.error || '组网操作正在进行，请稍候。', 'warn')
+          } else {
+            let msg = data.error || data.message || `HTTP ${resp.status}`
+            if (/cannot unmarshal string into Go struct field Config\.nodeId/.test(String(msg))) {
+              msg +=
+                '\n【诊断】组网服务仍是旧版本，安装包升级没有生效。' +
+                '请以管理员身份执行：net stop CFPilotMesh  →  sc delete CFPilotMesh  →  重新运行安装程序。'
+            }
+            log('启动失败：' + msg, 'err')
+          }
+          return false
+        }
+        serviceTransition = undefined
+        meshRunning = true
+        meshProfiles[profileName] = cfg
+        meshActiveProfile = profileName
+        meshShowSetup = false
+        renderMeshProfileSelect()
+        closeMeshAdvanced()
+        try {
+          await saveMeshProfileOnService(profileName, cfg)
+        } catch (err) {
+          log('组网已启动，但档案保存失败，重启后可能无法自动恢复。' + (err instanceof Error ? ' ' + err.message : ''), 'warn')
+        }
+        if (options.restart) {
+          log('组网已重启，新参数已生效。', 'ok')
+        } else {
+          log('组网已启动。其他设备无需填写网络名或密钥：把「邀请设备」里的链接发过去，对方粘贴即可加入。', 'ok')
+        }
+        if (!meshHasRelay(cfg)) {
+          log('注意：当前未配置任何中继，只有同局域网或公网可达的设备能直连。', 'warn')
+        }
+        await refreshMeshStatus()
+        if (!options.restart && options.showInfo) {
+          window.setTimeout(() => ($('btnMeshInfo') as HTMLButtonElement | null)?.click(), 0)
+        }
+        return true
+      } catch (err) {
+        log('启动失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+        return false
+      } finally {
+        finishMeshAction()
+      }
+    }
+
+    $('btnMeshCreateStart')?.addEventListener('click', async () => {
+      if (meshTransition()) return
+      const requested = ($('meshSetupNetwork')?.value || '').trim()
+      let defaults: ReturnType<typeof createMeshInviteDefaults>
+      try {
+        defaults = createMeshInviteDefaults({ networkName: requested, psk: '', virtualIp: '' })
+      } catch (err) {
+        log(err instanceof Error ? err.message : String(err), 'warn')
+        return
+      }
+      applyMeshFieldValues({
+        meshNetwork: defaults.networkName,
+        meshPsk: defaults.psk,
+        meshVirtualIp: defaults.virtualIp,
+      })
+      meshPeers = []
+      renderMeshPeers()
+      if (!validateMeshRelayInputs()) return
+      const cfg = collectMeshConfig()
+      if (!cfg.networkName || !cfg.psk || !cfg.virtualIp) {
+        log('网络参数生成失败，请打开高级设置手动填写。', 'err')
+        return
+      }
+      const name = String(cfg.networkName)
+      if (await startMeshWithConfig(name, cfg, { showInfo: true })) {
+        const input = $('meshSetupNetwork')
+        if (input) input.value = ''
+        switchMeshSetupTab('create')
+        hideMeshConfig()
+      }
+    })
+
+    $('btnMeshJoinStart')?.addEventListener('click', async () => {
+      if (meshTransition()) return
+      const input = document.getElementById('meshInviteInput') as HTMLTextAreaElement | null
+      const uri = (input?.value || '').trim()
+      if (!uri) {
+        log('请粘贴邀请链接。', 'warn')
+        return
+      }
+      try {
+        const resp = await fetch('/api/mesh/invite/parse', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin', body: JSON.stringify({ uri }),
+        })
+        const parsed = await resp.json().catch(() => ({}))
+        if (!resp.ok) {
+          log('邀请链接解析失败：' + (parsed.error || `HTTP ${resp.status}`), 'err')
+          return
+        }
+        // 加入的是另一张网络：先清掉上一张网络的监听、中继与监测字段，
+        // 避免把旧值带进新网络。
+        clearMeshConfigForm()
+        applyMeshFieldValues(meshInviteFormValues(parsed))
+        if (!validateMeshRelayInputs()) return
+        meshPeers = parsed.peerNodeId
+          ? [{ nodeId: parsed.peerNodeId, addr: parsed.peerAddr || '', staticPub: parsed.peerPub || '', virtualIp: parsed.peerVip || '', name: parsed.peerName || undefined }]
+          : []
+        renderMeshPeers()
+        const cfg = collectMeshConfig()
+        const name = String(cfg.networkName || '邀请网络')
+        if (await startMeshWithConfig(name, cfg, { showInfo: false }) && input) input.value = ''
+      } catch (err) {
+        log('加入网络失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      }
+    })
+
+    $('btnMeshStart')?.addEventListener('click', async () => {
+      if (meshTransition()) return
+      if (!meshActiveProfile) {
+        log('请先在「开始组网」创建网络或使用邀请。', 'warn')
+        return
+      }
+      const saved = meshProfiles[meshActiveProfile]
+      if (!saved) {
+        log('当前网络配置不存在，请重新选择。', 'warn')
+        return
+      }
+      // 直接使用服务端档案，不再从表单二次拼装：表单映射漏字段会让
+      // 「重启组网」把 networkName / PSK 丢掉（曾报 NetworkName 不能为空）。
+      const cfg = { ...saved }
+      if (!cfg.networkName || !cfg.psk || !cfg.virtualIp) {
+        log('当前网络档案缺少网络名称、密钥或本机虚拟 IP，请点「编辑参数」补齐后再启动。', 'warn')
+        return
+      }
+      await startMeshWithConfig(meshActiveProfile, cfg, { showInfo: !meshRunning })
+    })
+
+    $('btnMeshSave')?.addEventListener('click', async () => {
+      if (meshTransition()) return
+      if (!validateMeshRelayInputs()) return
+      const cfg = collectMeshConfig()
+      if (!cfg.networkName || !cfg.psk || !cfg.virtualIp) {
+        log('请填写网络名称、网络密钥和本机虚拟 IP。', 'warn')
+        return
+      }
+      const previous = meshActiveProfile
+      // 档案名与网络名合并：改名即重命名档案，不再出现两个名字。
+      const name = String(cfg.networkName)
+      if (previous && previous !== name && meshRunning) {
+        log('请先停止组网，再修改网络名称。', 'warn')
+        return
+      }
+      if (previous && previous !== name && meshProfiles[name]) {
+        log('已有同名网络，请换一个名称。', 'warn')
+        return
+      }
+      const btn = $('btnMeshSave') as HTMLButtonElement | null
+      if (btn) btn.disabled = true
+      try {
+        meshProfiles[name] = cfg
+        if (previous && previous !== name) delete meshProfiles[previous]
+        meshActiveProfile = name
+        meshShowSetup = false
+        renderMeshProfileSelect()
+        await saveMeshProfileOnService(name, cfg)
+        await window.cfpilot.meshProfileSelect(name)
+        if (previous && previous !== name) {
+          try {
+            await window.cfpilot.meshProfileDelete(previous)
+          } catch (err) {
+            log('新网络已保存，但旧档案删除失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
+          }
+        }
+        closeMeshAdvanced()
+        if (meshRunning) {
+          log('参数已保存，正在重启组网…', 'ok')
+          const restarted = await startMeshWithConfig(name, cfg, { restart: true })
+          if (!restarted) {
+            log('参数已保存，但组网重启失败；请按上面的错误修正后点「启动组网」。', 'warn')
+          }
+        } else {
+          log('高级设置已保存；启动组网后生效。', 'ok')
+        }
+        await refreshMeshProfiles()
+      } catch (err) {
+        log('保存失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+        // 本地映射可能已经改过名，重新以服务端档案为准，避免界面与服务脱节。
+        await refreshMeshProfiles()
+      } finally {
+        if (btn) btn.disabled = false
+      }
+    })
+
+    $('btnMeshReset')?.addEventListener('click', async () => {
+      if (meshTransition()) return
+      if (!window.confirm('停止组网并删除本机保存的所有网络配置？其它设备不受影响。')) return
+      if (!beginMeshAction('stopping')) return
+      try {
+        if (meshRunning && !(await requestMeshStop())) return
+        const names = Object.keys(meshProfiles)
+        const results = await Promise.allSettled(names.map(name => window.cfpilot.meshProfileDelete(name)))
+        const failed = results.filter((result) => result.status === 'rejected').length
+        if (failed > 0) {
+          // 部分失败时不能假装已清空：以服务端剩余档案为准，让用户能重试。
+          await refreshMeshProfiles()
+          log(`有 ${failed} 个网络删除失败，请重试。`, 'err')
+          return
+        }
+        meshProfiles = {}
+        meshActiveProfile = ''
+        clearMeshConfigForm()
+        try {
+          for (const key of ['cfpilot-mesh-config', 'cfpilot-mesh-profiles', 'cfpilot-mesh-active-profile', 'cfpilot-mesh-invite']) {
+            localStorage.removeItem(key)
+          }
+        } catch { /* 存储不可用不阻断 */ }
+        renderMeshProfileSelect()
+        closeMeshAdvanced()
+        meshTopo?.setData([], [], { running: false, autoStart: meshPageActive })
+        await refreshMeshInvites()
+        log('已停止组网并清空本机配置。', 'ok')
+      } finally {
+        finishMeshAction()
+      }
+    })
+
+    // 停止组网
+    $('btnMeshStop')?.addEventListener('click', async () => {
+      if (!beginMeshAction('stopping')) return
+      try {
+        if (await requestMeshStop()) log('组网已停止', 'ok')
+      } finally {
+        finishMeshAction()
+      }
+    })
+
+    // ---- 组网入口优选（盲中继专用探测）----
+    //
+    // 与「入口优选」共用一套探测原语，但目标是盲中继域名 + Worker 房间路径，
+    // 判据是「能否 101」+ 握手 RTT。结果只用于组网的 WSS 入口，不进订阅。
+    type MeshScanRow = {
+      ip: string
+      port: number
+      ok: boolean
+      latencyMs: number
+      colo?: string
+      status?: number
+      attempts: number
+      successes: number
+      error?: string
+    }
+    let meshScanRows: MeshScanRow[] = []
+    let meshScanBusy = false
+
+    const meshScanKey = (r: MeshScanRow): string => (r.port === 443 ? r.ip : `${r.ip}:${r.port}`)
+
+    const renderMeshScanTable = (): void => {
+      const table = document.getElementById('meshScanTable') as HTMLTableElement | null
+      const body = document.getElementById('meshScanBody')
+      if (!table || !body) return
+      body.textContent = ''
+      if (meshScanRows.length === 0) {
+        table.hidden = true
+        return
+      }
+      table.hidden = false
+      meshScanRows.forEach((r, i) => {
+        const tr = document.createElement('tr')
+        const cells = [
+          String(i + 1),
+          meshScanKey(r),
+          r.colo || '—',
+          r.ok ? String(r.latencyMs) : '—',
+          `${r.successes}/${r.attempts}`,
+          r.ok ? '可用' : r.status ? `HTTP ${r.status}` : r.error || '失败',
+        ]
+        cells.forEach((text, idx) => {
+          const td = document.createElement('td')
+          td.textContent = text
+          if (idx === 5 && !r.ok) td.style.color = 'var(--muted)'
+          tr.append(td)
+        })
+        body.append(tr)
+      })
+      const best = meshScanRows.find((r) => r.ok)
+      const apply = document.getElementById('btnMeshScanApply') as HTMLButtonElement | null
+      if (apply) {
+        apply.disabled = !best
+        apply.dataset.ip = best ? meshScanKey(best) : ''
+      }
+    }
+
+    const runMeshScan = async (): Promise<void> => {
+      if (meshScanBusy) return
+      const domain = ($('meshScanDomain')?.value || '').trim()
+      const status = document.getElementById('meshScanStatus')
+      if (!domain) {
+        log('请先填写盲中继域名', 'warn')
+        return
+      }
+      const network = ($('meshNetwork')?.value || '').trim()
+      const psk = ($('meshPsk')?.value || '').trim()
+      if (!network || !psk) {
+        log('请先生成邀请链接，或填写网络名与网络密钥', 'warn')
+        return
+      }
+      const rawCandidates =
+        (document.getElementById('meshScanCandidates') as HTMLTextAreaElement | null)?.value || ''
+      const candidates = rawCandidates
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+      const btn = document.getElementById('btnMeshScanRun') as HTMLButtonElement | null
+      meshScanBusy = true
+      if (btn) {
+        btn.disabled = true
+        btn.textContent = '探测中…'
+      }
+      if (status) status.textContent = '正在探测盲中继 WebSocket 连通性，请稍候…'
+      try {
+        const resp = await fetch('/api/mesh/relay-scan', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({
+            candidates,
+            relayDomain: domain,
+            room: '',
+            network,
+            psk,
+            attempts: Number($('meshScanAttempts')?.value || 1),
+            maxCandidates: Number($('meshScanMax')?.value || 20),
+            timeoutMs: Number($('meshScanTimeout')?.value || 6000),
+          }),
+        })
+        const data = await resp.json().catch(() => ({}))
+        if (!resp.ok || data.ok === false) {
+          const msg = String(data.error || `HTTP ${resp.status}`)
+          if (status) status.textContent = '探测失败：' + msg
+          log('组网入口探测失败：' + msg, 'err')
+          return
+        }
+        meshScanRows = (data.results || []) as MeshScanRow[]
+        renderMeshScanTable()
+        const summary = `可用 ${data.usable} / ${data.total}，耗时 ${Math.round(Number(data.elapsedMs) || 0)}ms`
+        if (status) status.textContent = summary
+        log('组网入口探测完成：' + summary, 'ok')
+        try {
+          localStorage.setItem(
+            'cfpilot-mesh-entry-scan',
+            JSON.stringify({ at: Date.now(), domain, rows: meshScanRows })
+          )
+        } catch {
+          /* 存储不可用不阻断 */
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (status) status.textContent = '探测失败：' + msg
+        log('组网入口探测失败：' + msg, 'err')
+      } finally {
+        meshScanBusy = false
+        if (btn) {
+          btn.disabled = false
+          btn.textContent = '开始探测'
+        }
+      }
+    }
+
+    document.getElementById('btnMeshScanRun')?.addEventListener('click', () => {
+      void runMeshScan()
+    })
+
+    document.getElementById('btnMeshScanFillFromConfig')?.addEventListener('click', () => {
+      const d = ($('meshRelayDomain')?.value || '').trim()
+      const de = $('meshScanDomain')
+      if (de && d) de.value = d
+      if (!d) log('组网页还没填盲中继域名', 'warn')
+      else log('已从组网配置读取盲中继域名', 'ok')
+    })
+
+    // 内置候选源：拉回来只是候选，仍须探测 101 才算可用。
+    const loadMeshEntrySources = async (): Promise<void> => {
+      const sel = $('meshScanSource') as unknown as HTMLSelectElement | null
+      if (!sel) return
+      // 普通版没有 /api/mesh/entry-sources：跳过，避免启动时刷一条 404。
+      if (!(await meshVariantReady)) return
+      try {
+        const resp = await fetch('/api/mesh/entry-sources', { credentials: 'same-origin' })
+        const data = await resp.json().catch(() => ({}))
+        const list = (data.sources || []) as Array<{
+          id: string
+          name: string
+          region?: string
+        }>
+        for (const src of list) {
+          const opt = document.createElement('option')
+          opt.value = src.id
+          opt.textContent = src.region ? `${src.name}（${src.region}）` : src.name
+          sel.append(opt)
+        }
+      } catch {
+        /* 端点不可用时不阻断手动输入 */
+      }
+    }
+
+    document.getElementById('btnMeshScanFetchSource')?.addEventListener('click', async () => {
+      const sel = $('meshScanSource') as unknown as HTMLSelectElement | null
+      const sourceId = sel?.value || ''
+      if (!sourceId) {
+        log('请先选择内置候选源', 'warn')
+        return
+      }
+      const status = document.getElementById('meshScanStatus')
+      if (status) status.textContent = '正在拉取候选清单…'
+      try {
+        const resp = await fetch('/api/mesh/entry-fetch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ sourceId }),
+        })
+        const data = await resp.json().catch(() => ({}))
+        if (!resp.ok || data.ok === false) {
+          const msg = String(data.error || `HTTP ${resp.status}`)
+          if (status) status.textContent = '拉取失败：' + msg
+          log('拉取候选清单失败：' + msg, 'err')
+          return
+        }
+        const area = document.getElementById('meshScanCandidates') as HTMLTextAreaElement | null
+        if (area) area.value = String(data.text || '')
+        if (status) {
+          status.textContent = `已拉取 ${data.count} 个候选（第三方清单，须实测 101 才算可用）`
+        }
+        log(`已拉取 ${data.count} 个候选到候选框`, 'ok')
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (status) status.textContent = '拉取失败：' + msg
+        log('拉取候选清单失败：' + msg, 'err')
+      }
+    })
+
+    document.getElementById('btnMeshScanImport')?.addEventListener('click', () => {
+      ;(document.getElementById('meshScanFile') as HTMLInputElement | null)?.click()
+    })
+
+    document.getElementById('meshScanFile')?.addEventListener('change', () => {
+      const input = document.getElementById('meshScanFile') as HTMLInputElement | null
+      const file = input?.files?.[0]
+      if (!file) return
+      const reader = new FileReader()
+      reader.onload = () => {
+        const area = document.getElementById('meshScanCandidates') as HTMLTextAreaElement | null
+        if (area) area.value = String(reader.result || '')
+        log(`已导入文件：${file.name}`, 'ok')
+        if (input) input.value = ''
+      }
+      reader.readAsText(file)
+    })
+
+    void loadMeshEntrySources()
+
+    document.getElementById('btnMeshScanApply')?.addEventListener('click', () => {
+      const btn = document.getElementById('btnMeshScanApply') as HTMLButtonElement | null
+      const ip = btn?.dataset.ip || ''
+      if (!ip) return
+      const el = $('meshRelayConnectIp')
+      if (el) el.value = ip
+      const sel = $('meshRelayIpPick') as unknown as HTMLSelectElement | null
+      if (sel) sel.value = ip
+      log('已填入组网配置的 WSS 入口 IP：' + ip, 'ok')
+    })
+
+    // 恢复上次探测结果；没有历史时用当前组网配置预填目标，省一次手动输入
+    try {
+      const rawScan = localStorage.getItem('cfpilot-mesh-entry-scan')
+      if (rawScan) {
+        const saved = JSON.parse(rawScan) as { domain?: string; rows?: MeshScanRow[] }
+        const de = $('meshScanDomain')
+        if (de && saved.domain) de.value = saved.domain
+        meshScanRows = Array.isArray(saved.rows) ? saved.rows : []
+        renderMeshScanTable()
+      } else {
+        const de = $('meshScanDomain')
+        const d = ($('meshRelayDomain')?.value || '').trim()
+        if (de && d) de.value = d
+      }
+    } catch {
+      /* 忽略损坏的本地结果 */
+    }
+
+    /**
+     * 用现有优选结果填充「WSS 入口 IP」下拉。
+     *
+     * 不重新造一个 IP 优选：直接复用
+     *   - 入口优选：本机扫描历史里最近的 CF 边缘 IP（直连、延迟最低）
+     *   - 反代优选：本次会话反代体检的入选项（第三方入口，能绕过域名/IP 被阻断）
+     * 两者的 IP 都可以作为 TCP 目标，TLS SNI/Host 仍是盲中继域名。
+     */
+    async function refreshRelayIpPick(): Promise<void> {
+      // $() 的返回类型是 HTMLInputElement，这里实际是 <select>，需要经 unknown 断言
+      const sel = $('meshRelayIpPick') as unknown as HTMLSelectElement | null
+      const inp = $('meshRelayConnectIp')
+      if (!sel) return
+      const keep = sel.value
+      sel.innerHTML = '<option value="">— 手动输入 / 留空按域名解析 —</option>'
+      const add = (ip: string, group: string, note: string): void => {
+        if (!ip) return
+        const opt = document.createElement('option')
+        opt.value = ip
+        opt.textContent = group + ' · ' + ip + (note ? '（' + note + '）' : '')
+        sel.append(opt)
+      }
+      // 组网入口探测结果优先：这是唯一对盲中继口径真实的数据（真的打房间路径 + 101 + RTT）
+      for (const r of meshScanRows.filter((x) => x.ok).slice(0, 20)) {
+        add(meshScanKey(r), '组网入口', [r.colo, `${r.latencyMs}ms`].filter(Boolean).join(' '))
+      }
+      try {
+        const res = await window.cfpilot.getScanHistory()
+        const sessions = (res && res.sessions) || []
+        const latest = sessions[0]
+        if (latest) {
+          const seen = new Set<string>()
+          for (const e of latest.entries.slice(0, 30)) {
+            if (!e.ip || seen.has(e.ip)) continue
+            seen.add(e.ip)
+            const where = e.colo || e.city || ''
+            const ms = Math.round(Number(e.latency) || 0)
+            add(e.ip, '通用入口', [where, ms ? ms + 'ms' : '', '非盲中继实测'].filter(Boolean).join(' '))
+          }
+        }
+      } catch {
+        /* 历史不可用不阻断选择器 */
+      }
+      for (const ip of relayPicked.slice(0, 20)) add(ip, '反代优选', '')
+      if (keep) sel.value = keep
+      sel.onchange = () => {
+        if (inp) inp.value = sel.value
+      }
+    }
+
+    // ---- 组网状态（真实数据，每 2 秒刷新）----
+    // 早前界面完全没有轮询：启动后用户只能看着拓扑动画干等，
+    // 也分不清「已握手 / 握手中 / 对端根本不可达」。
+    type MeshStatus = {
+      running?: boolean
+      transition?: MeshTransition
+      nodeId?: string
+      virtualIp?: string
+      listen?: string
+      uptimeSec?: number
+      natType?: string
+      reflexive?: string
+      handshakeOk?: number
+      txFrames?: number
+      rxFrames?: number
+      txDropped?: number
+      rxDropped?: number
+      note?: string
+      network?: string
+      peers?: Array<{
+        nodeId: string
+        virtualIp?: string
+        addr?: string
+        state?: string
+        via?: string
+        rttMs?: number
+        lossRate?: number
+        online?: boolean
+        blocked?: boolean
+        name?: string
+        punchState?: string
+        punchKind?: string
+      }>
+    }
+    let lastMeshStatus: MeshStatus | null = null
+    const shortId = (s: string): string => (!s ? '—' : s.length > 8 ? s.slice(0, 8) : s)
+    const readableName = (name: string | undefined, fallback: string): string => {
+      const raw = (name || '').trim()
+      if (!raw) return fallback
+      const printable = [...raw].filter((ch) => {
+        const code = ch.codePointAt(0) ?? 0
+        return code >= 32 && code !== 127 && (code >= 0x20 && code <= 0x7e || code >= 0x80)
+      }).join('').trim()
+      return printable || fallback
+    }
+    const put = (id: string, text: string): void => {
+      const el = document.getElementById(id)
+      if (el) el.textContent = text
+    }
+    const fmtDur = (sec: number): string => {
+      if (!sec || sec < 1) return '—'
+      const h = Math.floor(sec / 3600)
+      const m = Math.floor((sec % 3600) / 60)
+      const s = sec % 60
+      return h > 0 ? `${h}h${m}m` : m > 0 ? `${m}m${s}s` : `${s}s`
+    }
+    const refreshMeshStatus = async (): Promise<void> => {
+      const request = ++statusRequest
+      let data: MeshStatus
+      try {
+        const resp = await fetch('/api/mesh/status', { credentials: 'same-origin' })
+        if (!resp.ok) return
+        data = (await resp.json()) as MeshStatus
+      } catch {
+        return
+      }
+      if (request <= appliedStatusRequest) return
+      appliedStatusRequest = request
+      lastMeshStatus = data
+      const running = !!data.running
+      serviceTransition = data.transition === 'starting' || data.transition === 'stopping' ? data.transition : undefined
+      const transition = meshTransition()
+      const transitionLabel = transition === 'starting' ? '正在启动…' : transition === 'stopping' ? '正在停止…' : ''
+      // 运行状态 pill：文案 + 配色（运行中绿色，未运行中性）
+      const runPill = document.getElementById('meshStatRunning')
+      if (runPill) {
+        runPill.textContent = transitionLabel || (running ? '运行中' : '未运行')
+        runPill.className = 'topo-pill' + (running && !transition ? ' ok' : '')
+      }
+      meshRunning = running
+      updateMeshHomeVisibility()
+      applyMeshButtons()
+      const onlineCount = (data.peers || []).filter((p) => p.online && !p.blocked).length
+      const liveNetwork = (data.network || '').trim() || meshActiveProfile
+      put('meshTopNetwork', liveNetwork || '未选择网络')
+      put('meshTopVip', running ? (data.virtualIp || '—') : '—')
+      put('meshTopPeers', running ? String(onlineCount + 1) : '0')
+      put('meshTopoSummary', transitionLabel || (running ? (onlineCount > 0 ? `${onlineCount} 台对端在线` : '等待对端加入') : meshActiveProfile ? '等待启动' : '还没有网络'))
+      if (running && Date.now() - lastInviteRefresh > 4000) {
+        lastInviteRefresh = Date.now()
+        void refreshMeshInvites()
+      }
+      put('meshStatFrames', `${data.txFrames || 0} / ${data.rxFrames || 0}`)
+      put('meshStatDrop', `${data.txDropped || 0} / ${data.rxDropped || 0}`)
+      put('meshStatNat', data.natType || '—')
+      put('meshStatReflex', data.reflexive || '—')
+      const v6El = $('topoIpv6')
+      if (v6El) v6El.textContent = (data as MeshStatus & { reflexive6?: string }).reflexive6 || '—'
+      put('meshStatNote', data.note || transitionLabel || (running ? '运行中：等待对端或已在线' : ''))
+
+      const peers = data.peers || []
+      const phase = resolveTopoPhase(running, peers.length)
+
+      // ---- 先画拓扑：即使 0 个对端也要画（本机 + 空态雷达动画）。
+      // 旧实现在「没有对端」时提前 return，连 setData 都跳过了 —— 画布自然一片空白。
+      const nodes: TopoNode[] = [{
+        id: data.nodeId || 'local',
+        label: '本机' + (data.virtualIp ? ` ${data.virtualIp}` : ''),
+        vip: data.virtualIp || '',
+        connType: 'self',
+        up: running,
+      }]
+      for (const p of peers) {
+        nodes.push({
+          id: p.nodeId,
+          label: readableName(p.name, p.virtualIp || shortId(p.nodeId)),
+          vip: p.virtualIp || shortId(p.nodeId),
+          connType: (p.via === 'wss' || p.via === 'relay') ? 'relay' : 'p2p',
+          up: !!p.online && !p.blocked,
+          rttMs: p.online && !p.blocked ? (p.rttMs || null) : null,
+          lossPct: p.online && !p.blocked ? Math.round((p.lossRate || 0) * 100) : null,
+          punchState: p.punchState,
+          punchKind: p.punchKind,
+        })
+      }
+      const nowMs = performance.now()
+      const tx = data.txFrames || 0
+      const rx = data.rxFrames || 0
+      if (running && (tx > topoLastTx || rx > topoLastRx)) {
+        for (const p of peers) {
+          if (!p.online) continue
+          topoPulses.push({ id: `${nowMs}-${p.nodeId}`, to: p.nodeId, kind: 'traffic', bornAt: nowMs })
+        }
+      }
+      topoLastTx = Math.max(topoLastTx, tx)
+      topoLastRx = Math.max(topoLastRx, rx)
+      topoPulses = topoPulses.filter((x) => nowMs - x.bornAt < 2000).slice(-60)
+      meshTopo?.setData(nodes, topoPulses, { running, autoStart: meshPageActive })
+
+      // ---- 空态浮层：未启动 / 等待对端两套文案；有对端时整块淡出 ----
+      const emptyEl = document.getElementById('topoEmpty')
+      if (emptyEl) {
+        emptyEl.classList.toggle('hide', phase === 'active')
+        if (phase !== 'active') {
+          const title = document.getElementById('topoEmptyTitle')
+          const text = document.getElementById('topoEmptyText')
+          if (title) title.textContent = transitionLabel || (running ? '等待对端连接…' : '组网未启动')
+          if (text) {
+            text.textContent = transition ? '' : running
+              ? '其他设备无需填写网络名或密钥：在「邀请设备」生成链接，对方粘贴即可。若对方已加入仍连不上，再检查两端中继配置。'
+              : '选择已保存的网络或创建网络。'
+          }
+        }
+      }
+      const topoBadge = document.getElementById('topoBadge')
+      const onlineList = document.getElementById('topoIpList')
+      if (topoBadge) {
+        const onlinePeers = peers.filter((p) => p.online).length
+        const online = running ? onlinePeers + 1 : 0
+        topoBadge.textContent = transitionLabel || (phase === 'active' ? `${online} 台在线` : running ? '扫描中…' : '待启动')
+        if (onlineList) {
+          onlineList.textContent = ''
+          if (running) {
+            const rows: Array<{ name: string; vip: string }> = [
+              { name: '本机', vip: data.virtualIp || '—' },
+              ...peers.filter((p) => p.online).map((p) => ({ name: readableName(p.name, shortId(p.nodeId)), vip: p.virtualIp || '—' })),
+            ]
+            for (const row of rows) {
+              const item = document.createElement('div')
+              item.className = 'topo-ip-row'
+              item.title = `点击复制 ${row.vip}`
+              const name = document.createElement('span')
+              name.className = 'name'
+              name.textContent = row.name
+              const ip = document.createElement('span')
+              ip.textContent = row.vip
+              item.append(name, ip)
+              item.addEventListener('click', () => copy(row.vip))
+              onlineList.append(item)
+            }
+          }
+        }
+      }
+      const peerBadge = document.getElementById('meshPeerBadge')
+      if (peerBadge) peerBadge.textContent = `${peers.length} 个对端`
+
+      const infoModal = document.getElementById('meshInfoModal')
+      if (infoModal && !infoModal.hidden) renderMeshInfo()
+
+      // ---- 节点列表（只放对端；为空时给一行可操作的提示） ----
+      const tbody = document.getElementById('meshLivePeers')
+      if (!tbody) return
+      tbody.textContent = ''
+      if (peers.length === 0) {
+        const tr = document.createElement('tr')
+        const td = document.createElement('td')
+        td.colSpan = 7
+        td.className = 'topo-peer-empty'
+        td.textContent = '还没有对端节点。启动网络后，在「邀请设备」中生成链接发给新设备。'
+        tr.append(td)
+        tbody.append(tr)
+        return
+      }
+      for (const p of peers) {
+        const tr = document.createElement('tr')
+        const punchLabel = (): string => {
+          if (p.blocked) return '本机已断开'
+          if (p.punchState === 'direct') return '直连已建立'
+          if (p.punchState === 'probing' || p.punchState === 'retrying') {
+            return `打洞中${p.punchKind ? '·' + p.punchKind : ''}`
+          }
+          if (p.punchState === 'failed') return '打洞失败（中继保持）'
+          return p.state || (p.online ? '已连接' : '等待对端')
+        }
+        const cells = [
+          readableName(p.name, shortId(p.nodeId)),
+          p.virtualIp || '—',
+          p.via || '—',
+          punchLabel(),
+          p.rttMs ? `${p.rttMs} ms` : '—',
+          `${Math.round((p.lossRate || 0) * 100)}%`,
+        ]
+        cells.forEach((c, index) => {
+          const td = document.createElement('td')
+          if (index === 1 && p.virtualIp) {
+            const link = document.createElement('span')
+            link.className = 'copy-ip'
+            link.textContent = c
+            link.title = '点击复制虚拟 IP'
+            link.addEventListener('click', () => copy(p.virtualIp || ''))
+            td.append(link)
+          } else {
+            td.textContent = c
+          }
+          tr.append(td)
+        })
+        const actionTd = document.createElement('td')
+        const action = document.createElement('button')
+        action.className = 'btn btn-ghost'
+        action.style.padding = '3px 8px'
+        action.style.fontSize = '11.5px'
+        action.textContent = p.blocked ? '恢复' : '断开'
+        action.title = p.blocked ? '恢复本机与该设备的通信' : '仅在本机断开，可随时恢复'
+        action.addEventListener('click', () => {
+          if (p.blocked) void restoreMeshPeer(p.nodeId, p.name || '')
+          else void disconnectMeshPeer(p.nodeId, p.name || '')
+        })
+        actionTd.append(action)
+        tr.append(actionTd)
+        if (p.online && !p.blocked) tr.style.color = '#22c55e'
+        tbody.append(tr)
+      }
+    }
+    // 只在 +mesh 版轮询：普通版每 2 秒一条 404 会把日志页刷满。
+    void meshVariantReady.then((meshOn) => {
+      if (!meshOn) {
+        // 普通版：组网页整块隐藏，拓扑动画没必要空转（也不该假装自己"在扫描"）。
+        meshTopo?.stop()
+        return
+      }
+      window.setInterval(() => {
+        void refreshMeshStatus()
+      }, 2000)
+      void refreshMeshStatus()
+    })
+
+    const applyMeshFieldValues = (values: Record<string, string | boolean>): void => {
+      for (const [id, value] of Object.entries(values)) {
+        const element = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null
+        if (!element) continue
+        if (typeof value === 'boolean' && element instanceof HTMLInputElement) element.checked = value
+        else if (typeof value === 'string') element.value = value
+      }
+    }
+    const applyMeshSaved = (saved: Record<string, unknown>): void => {
+      applyMeshFieldValues(meshProfileFormValues(saved))
+      meshPeers = Array.isArray(saved.peers)
+        ? (saved.peers as typeof meshPeers).filter((peer) => peer && typeof peer.nodeId === 'string').map((peer) => ({ ...peer }))
+        : []
+      renderMeshPeers()
+    }
+    const clearMeshConfigForm = (): void => {
+      applyMeshSaved({})
+      for (const id of ['meshInviteOut', 'meshRelayIpPick', 'meshRelayDeployOut', 'meshRelayInitOut', 'peerNodeId', 'peerAddr', 'peerPub', 'peerVip']) {
+        const element = document.getElementById(id) as HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | null
+        if (element) element.value = ''
+      }
+      const ttl = document.getElementById('meshInviteTtl') as HTMLSelectElement | null
+      if (ttl) ttl.value = '2'
+      const setupName = $('meshSetupNetwork')
+      if (setupName) setupName.value = ''
+    }
+
+    // 旧版把配置留在 localStorage：测试版直接丢弃，不再迁移或读取。
+    try {
+      for (const key of ['cfpilot-mesh-config', 'cfpilot-mesh-profiles', 'cfpilot-mesh-active-profile', 'cfpilot-mesh-invite']) {
+        localStorage.removeItem(key)
+      }
+      const edge = localStorage.getItem('cfpilot-mesh-edge-deploy')
+      if (edge) lastEdgeDeploy = JSON.parse(edge) as typeof lastEdgeDeploy
+    } catch { /* 忽略损坏的本地缓存 */ }
+
+    let meshShowSetup = true
+    let meshSetupReturn = ''
+    let lastInviteRefresh = 0
+
+    const renderMeshProfileSelect = (): void => {
+      const select = $sel('meshProfileSelect') as HTMLSelectElement | null
+      if (!select) return
+      const names = Object.keys(meshProfiles).sort()
+      select.innerHTML =
+        '<option value="">— 未选择网络 —</option>' +
+        names.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('')
+      select.value = meshActiveProfile && names.includes(meshActiveProfile) ? meshActiveProfile : ''
+      if (names.length === 0) meshShowSetup = true
+      updateMeshHomeVisibility()
+      applyMeshButtons()
+    }
+
+    const updateMeshHomeVisibility = (): void => {
+      const hasProfiles = Object.keys(meshProfiles).length > 0
+      const setup = $('meshSetupCard')
+      const current = $('meshCurrentCard')
+      const invite = $('meshInviteCard')
+      if (setup) setup.hidden = !meshShowSetup || meshRunning
+      if (current) current.hidden = meshShowSetup || !hasProfiles
+      if (invite) invite.hidden = !meshRunning
+      const createBtn = $('btnMeshProfileCreate') as HTMLButtonElement | null
+      if (createBtn) createBtn.textContent = meshShowSetup && hasProfiles ? '返回当前网络' : '新建 / 加入'
+    }
+
+    const showMeshConfig = (_mode: 'create' | 'edit', _name: string): void => {
+      meshProfileMode = _mode
+      const modal = $('meshAdvancedModal')
+      if (modal) modal.hidden = false
+    }
+
+    const hideMeshConfig = (): void => {
+      meshProfileMode = 'idle'
+      const modal = $('meshAdvancedModal')
+      if (modal) modal.hidden = true
+    }
+
+    const refreshMeshProfiles = async (): Promise<void> => {
+      if (!(await meshVariantReady)) return
+      try {
+        const state = await window.cfpilot.meshProfiles()
+        const next: Record<string, Record<string, unknown>> = {}
+        for (const profile of state.profiles || []) {
+          if (profile && typeof profile.name === 'string' && profile.config) next[profile.name] = profile.config
+        }
+        meshProfiles = next
+        const selected = typeof state.selected === 'string' ? state.selected : ''
+        meshActiveProfile = selected && next[selected] ? selected : (Object.keys(next).sort()[0] || '')
+        // 服务自动恢复网络时，refreshMeshStatus 可能先到；只要已有档案就展示
+        // 当前网络，不能因为运行中而把 setup 与 current 两块都藏掉。
+        meshShowSetup = Object.keys(next).length === 0
+        renderMeshProfileSelect()
+        if (meshActiveProfile && next[meshActiveProfile]) applyMeshSaved(next[meshActiveProfile])
+        updateMeshHomeVisibility()
+      } catch { /* 服务未就绪时保持空态 */ }
+    }
+
+    const refreshMeshInvites = async (): Promise<void> => {
+      const card = $('meshInviteCard')
+      if (!meshRunning || !(await meshVariantReady)) {
+        if (card) card.hidden = true
+        return
+      }
+      if (card) card.hidden = false
+      try {
+        const sessions = await window.cfpilot.meshInvites()
+        renderMeshInvites(sessions)
+      } catch { /* 邀请列表失败不打断拓扑刷新 */ }
+    }
+
+    const formatRemain = (ms: number): string => {
+      const sec = Math.max(0, Math.floor(ms / 1000))
+      const h = Math.floor(sec / 3600)
+      const m = Math.floor((sec % 3600) / 60)
+      if (h > 0) return `${h} 小时 ${m} 分`
+      return `${Math.max(1, m)} 分钟`
+    }
+
+    const renderMeshInvites = (sessions: CFPilotMeshInviteSession[]): void => {
+      const list = $('meshInviteSessions')
+      const badge = $('meshInviteBadge')
+      if (!list) return
+      list.textContent = ''
+      const now = Date.now()
+      // expiresAtMs=0 是永久链接：不能当成「已过期」过滤掉。
+      const active = sessions.filter(s => !s.revoked && (s.expiresAtMs === 0 || s.expiresAtMs > now))
+      const guestCount = active.reduce((sum, s) => sum + (s.guests?.length || 0), 0)
+      if (badge) badge.textContent = `${guestCount} 台加入`
+      if (active.length === 0) {
+        const empty = document.createElement('div')
+        empty.className = 'mesh-invite-empty'
+        empty.textContent = '还没有邀请会话。生成链接后，加入的设备会显示在这里。'
+        list.append(empty)
+        return
+      }
+      for (const session of active) {
+        const row = document.createElement('div')
+        row.className = 'mesh-invite-row'
+        const main = document.createElement('div')
+        main.className = 'g-main'
+        const title = document.createElement('span')
+        title.className = 'g-name'
+        title.textContent = session.expiresAtMs === 0
+          ? '邀请 · 永久有效'
+          : `邀请 · 剩余 ${formatRemain(session.expiresAtMs - now)}`
+        const meta = document.createElement('span')
+        meta.className = 'g-meta'
+        const guests = session.guests || []
+        meta.textContent = guests.length > 0 ? `${guests.length} 台设备加入` : '等待设备加入'
+        main.append(title, meta)
+        const actions = document.createElement('div')
+        actions.className = 'g-actions'
+        const revoke = document.createElement('button')
+        revoke.className = 'btn btn-ghost'
+        revoke.textContent = '移除记录'
+        revoke.title = '只移除本机记录；已经发出的链接不会因此失效'
+        revoke.addEventListener('click', async () => {
+          const warning = session.expiresAtMs === 0
+            ? '移除这条永久邀请记录？已经拿到链接的设备仍可随时加入；要真正阻止，必须更换网络密钥并重建网络。'
+            : '移除这条邀请记录？已经拿到链接的设备仍可在到期前加入；要立即阻止，请更换网络密钥并重建网络。'
+          if (!window.confirm(warning)) return
+          try {
+            await window.cfpilot.meshInviteRevoke(session.id)
+            log('邀请记录已移除。', 'ok')
+            await refreshMeshInvites()
+          } catch (err) {
+            log('移除邀请记录失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+          }
+        })
+        actions.append(revoke)
+        row.append(main, actions)
+        list.append(row)
+
+        for (const guest of guests) {
+          const guestRow = document.createElement('div')
+          guestRow.className = 'mesh-invite-row'
+          const guestMain = document.createElement('div')
+          guestMain.className = 'g-main'
+          const guestName = document.createElement('span')
+          guestName.className = 'g-name'
+          guestName.textContent = readableName(guest.name, shortId(guest.nodeId))
+          const guestMeta = document.createElement('span')
+          guestMeta.className = 'g-meta'
+          guestMeta.textContent = `${guest.virtualIp || '—'} · ${guest.blocked ? '已断开' : guest.online ? '在线' : '离线'}`
+          guestMain.append(guestName, guestMeta)
+          const guestActions = document.createElement('div')
+          guestActions.className = 'g-actions'
+          if (guest.blocked) {
+            const unblock = document.createElement('button')
+            unblock.className = 'btn btn-ghost'
+            unblock.textContent = '恢复'
+            unblock.addEventListener('click', () => void restoreMeshPeer(guest.nodeId, guest.name || ''))
+            guestActions.append(unblock)
+          } else {
+            const disconnect = document.createElement('button')
+            disconnect.className = 'btn btn-ghost'
+            disconnect.textContent = '断开'
+            disconnect.disabled = !guest.online
+            disconnect.addEventListener('click', () => void disconnectMeshPeer(guest.nodeId, guest.name || ''))
+            guestActions.append(disconnect)
+          }
+          guestRow.append(guestMain, guestActions)
+          list.append(guestRow)
+        }
+      }
+    }
+
+    let meshInfoRevealSecret = false
+
+    const activeMeshConfig = (): Record<string, unknown> => (meshActiveProfile && meshProfiles[meshActiveProfile]) ? meshProfiles[meshActiveProfile] : {}
+
+    const meshInfoRelayText = (cfg: Record<string, unknown>): string => {
+      const parts: string[] = []
+      const domain = String(cfg.relayDomain ?? cfg.RelayDomain ?? '').trim()
+      if (domain) {
+        const room = String(cfg.relayRoom ?? cfg.RelayRoom ?? '').trim()
+        parts.push('CF 盲中继：' + domain + (room ? '（房间 ' + room + '）' : ''))
+      }
+      const servers = Array.isArray(cfg.relayServers) ? cfg.relayServers as Array<Record<string, unknown>> : []
+      servers.forEach((server, index) => {
+        const addr = String(server.addr ?? server.Addr ?? '').trim()
+        if (!addr) return
+        const blind = server.blind === true || server.Blind === true
+        parts.push('服务器中继' + (servers.length > 1 ? String(index + 1) : '') + '：' + addr + '（' + (blind ? '盲中继' : '令牌中继') + '）')
+      })
+      return parts.length > 0 ? parts.join('；') : '未配置（仅直连）'
+    }
+
+    const meshInfoManualText = (cfg: Record<string, unknown>, showSecret: boolean): string => {
+      const status = lastMeshStatus
+      const running = Boolean(status?.running || meshRunning)
+      const network = String(status?.network || cfg.networkName || meshActiveProfile || '').trim() || '—'
+      const psk = String(cfg.psk || '').trim()
+      const vip = String((running ? status?.virtualIp : '') || cfg.virtualIp || '').trim() || '—'
+      const nodeId = String(status?.nodeId || cfg.nodeId || ($('meshNodeId')?.value || '') || '').trim() || '—'
+      const listen = String((running ? status?.listen : '') || cfg.listen || '').trim() || '—'
+      const tunnelPub = localStorage.getItem('cfpilot-mesh-tunnel-pub') || ''
+      const lines = [
+        '# CFPilot 当前网络参数（只读）',
+        '网络名称: ' + network,
+        '网络密钥: ' + (psk ? (showSecret ? psk : '（已隐藏，点「显示密钥」查看）') : '—'),
+        '本机虚拟 IP: ' + vip,
+        '本机节点 ID: ' + nodeId,
+        '本机隧道公钥: ' + (tunnelPub || '—'),
+        'UDP 监听: ' + listen,
+      ]
+      const domain = String(cfg.relayDomain ?? cfg.RelayDomain ?? '').trim()
+      if (domain) {
+        lines.push('CF 盲中继域名: ' + domain)
+        const room = String(cfg.relayRoom || '').trim()
+        if (room) lines.push('CF 盲中继房间: ' + room)
+        const connectIp = String(cfg.relayConnectIp || '').trim()
+        if (connectIp) lines.push('WSS 入口 IP: ' + connectIp)
+      }
+      const servers = Array.isArray(cfg.relayServers) ? cfg.relayServers as Array<Record<string, unknown>> : []
+      servers.forEach((server, index) => {
+        const id = String(server.nodeId ?? server.NodeID ?? '').trim()
+        const addr = String(server.addr ?? server.Addr ?? '').trim()
+        if (!id && !addr) return
+        const blind = server.blind === true || server.Blind === true
+        const token = String(server.token ?? server.Token ?? '').trim()
+        lines.push('服务器中继' + (servers.length > 1 ? String(index + 1) : '') + ': ' + (id || '—') + ' @ ' + (addr || '—') + '（' + (blind ? '零知识盲中继' : '令牌中继') + '）')
+        if (!blind) lines.push('中继准入令牌: ' + (token ? (showSecret ? token : '（已隐藏）') : '—（未填写）'))
+      })
+      if (servers.length === 0 && !domain) lines.push('中继: 未配置（仅直连）')
+      lines.push(
+        '',
+        '# 其他设备无需手抄以上参数：在「邀请设备」生成链接，对方粘贴即可加入。',
+        '# 若必须手动填写：网络名称、网络密钥、中继参数照抄；',
+        '# 虚拟 IP 改成同一 /24 内未占用的地址；节点 ID 与隧道公钥由对方本机自动生成，不要复制本机的。',
+      )
+      return lines.join('\n')
+    }
+
+    const renderMeshInfo = (): void => {
+      const cfg = activeMeshConfig()
+      const status = lastMeshStatus
+      const running = Boolean(status?.running || meshRunning) && !meshTransition()
+      put('meshInfoStatus', running ? '运行中' : '未运行')
+      put('meshInfoNetwork', String(status?.network || cfg.networkName || meshActiveProfile || '—'))
+      put('meshInfoVip', String((running ? status?.virtualIp : '') || cfg.virtualIp || '—'))
+      put('meshInfoNode', String(status?.nodeId || cfg.nodeId || ($('meshNodeId')?.value || '') || '—'))
+      put('meshInfoListen', String((running ? status?.listen : '') || cfg.listen || '—'))
+      put('meshInfoRelay', meshInfoRelayText(cfg))
+      const warn = $('meshInfoRelayWarn')
+      if (warn) warn.hidden = meshHasRelay(cfg)
+      const invite = $('btnMeshInfoInvite') as HTMLButtonElement | null
+      if (invite) invite.disabled = !running
+      const manual = document.getElementById('meshInfoManual') as HTMLTextAreaElement | null
+      if (manual) manual.value = meshInfoManualText(cfg, meshInfoRevealSecret)
+      const reveal = $('btnMeshInfoReveal')
+      if (reveal) reveal.textContent = meshInfoRevealSecret ? '隐藏密钥' : '显示密钥'
+    }
+
+    const openMeshInfo = async (): Promise<void> => {
+      if (!meshActiveProfile && !meshRunning) {
+        log('还没有当前网络，请先创建或加入网络。', 'warn')
+        return
+      }
+      meshInfoRevealSecret = false
+      renderMeshInfo()
+      const modal = $('meshInfoModal')
+      if (modal) modal.hidden = false
+      // 隧道公钥只在首次身份加载时写入 localStorage；如果还没有，补一次。
+      if (!localStorage.getItem('cfpilot-mesh-tunnel-pub')) {
+        try {
+          const resp = await fetch('/api/mesh/identity')
+          const identity = await resp.json().catch(() => ({}))
+          if (resp.ok && identity.tunnelPub) localStorage.setItem('cfpilot-mesh-tunnel-pub', identity.tunnelPub)
+          if (resp.ok && identity.nodeId) localStorage.setItem('cfpilot-mesh-node-id', identity.nodeId)
+        } catch { /* 只读信息缺公钥不影响查看 */ }
+        renderMeshInfo()
+      }
+    }
+
+    const closeMeshInfo = (): void => {
+      const modal = $('meshInfoModal')
+      if (modal) modal.hidden = true
+      meshInfoRevealSecret = false
+    }
+
+    $('btnMeshInfo')?.addEventListener('click', () => void openMeshInfo())
+    $('btnMeshInfoClose')?.addEventListener('click', closeMeshInfo)
+    $('meshInfoModal')?.addEventListener('click', (event) => {
+      if (event.target === event.currentTarget) closeMeshInfo()
+    })
+    $('btnMeshInfoReveal')?.addEventListener('click', () => {
+      meshInfoRevealSecret = !meshInfoRevealSecret
+      const manual = document.getElementById('meshInfoManual') as HTMLTextAreaElement | null
+      if (manual) manual.value = meshInfoManualText(activeMeshConfig(), meshInfoRevealSecret)
+      const reveal = $('btnMeshInfoReveal')
+      if (reveal) reveal.textContent = meshInfoRevealSecret ? '隐藏密钥' : '显示密钥'
+    })
+    $('btnMeshInfoCopy')?.addEventListener('click', () => {
+      if (!meshInfoRevealSecret && !window.confirm('手动配置包含网络密钥与中继令牌。复制到剪贴板？')) return
+      copy(meshInfoManualText(activeMeshConfig(), true))
+    })
+    $('btnMeshInfoConfigureRelay')?.addEventListener('click', () => {
+      closeMeshInfo()
+      openMeshAdvanced()
+    })
+    $('btnMeshInfoInvite')?.addEventListener('click', () => {
+      closeMeshInfo()
+      if (!meshRunning) {
+        log('请先启动组网，再生成邀请链接。', 'warn')
+        return
+      }
+      $('btnMeshMakeInvite')?.click()
+      $('meshInviteCard')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && !($('meshInfoModal')?.hidden ?? true)) closeMeshInfo()
+    })
+
+    const disconnectMeshPeer = async (nodeId: string, name: string): Promise<void> => {
+      if (!window.confirm(`断开与“${readableName(name, shortId(nodeId))}”的连接？仅本机生效，可随时恢复。`)) return
+      try {
+        await window.cfpilot.meshPeerDisconnect(nodeId)
+        log('已在本机断开该设备。', 'ok')
+        await Promise.all([refreshMeshStatus(), refreshMeshInvites()])
+      } catch (err) {
+        log('断开失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      }
+    }
+
+    const restoreMeshPeer = async (nodeId: string, name: string): Promise<void> => {
+      try {
+        await window.cfpilot.meshPeerUnblock(nodeId)
+        log(`已恢复与“${readableName(name, shortId(nodeId))}”的连接。`, 'ok')
+        await Promise.all([refreshMeshStatus(), refreshMeshInvites()])
+      } catch (err) {
+        log('恢复失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      }
+    }
+
+    $('btnMeshProfileCreate')?.addEventListener('click', () => {
+      if (meshTransition()) return
+      if (meshRunning) {
+        log('请先停止组网，再新建或加入其它网络。', 'warn')
+        return
+      }
+      if (meshShowSetup && Object.keys(meshProfiles).length > 0) {
+        meshShowSetup = false
+        meshActiveProfile = meshSetupReturn && meshProfiles[meshSetupReturn] ? meshSetupReturn : (Object.keys(meshProfiles).sort()[0] || '')
+        renderMeshProfileSelect()
+        if (meshActiveProfile) applyMeshSaved(meshProfiles[meshActiveProfile])
+        updateMeshHomeVisibility()
+        return
+      }
+      meshSetupReturn = meshActiveProfile
+      meshShowSetup = true
+      meshActiveProfile = ''
+      clearMeshConfigForm()
+      switchMeshSetupTab('create')
+      renderMeshProfileSelect()
+      updateMeshHomeVisibility()
+    })
+
+    $('btnMeshProfileEdit')?.addEventListener('click', () => {
+      if (meshTransition()) return
+      const name = meshActiveProfile || $sel('meshProfileSelect')?.value || ''
+      const saved = meshProfiles[name]
+      if (!name || !saved) { log('请先选择一个网络。', 'warn'); return }
+      applyMeshSaved(saved)
+      meshActiveProfile = name
+      renderMeshProfileSelect()
+      showMeshConfig('edit', name)
+    })
+
+    $('btnMeshProfileDelete')?.addEventListener('click', async () => {
+      if (meshTransition()) return
+      if (meshRunning) { log('请先停止组网，再删除网络。', 'warn'); return }
+      const name = meshActiveProfile || $sel('meshProfileSelect')?.value || ''
+      if (!name) { log('请先选择一个网络。', 'warn'); return }
+      if (!window.confirm(`删除网络“${name}”？本机保存的配置与邀请记录会被移除。`)) return
+      try {
+        await window.cfpilot.meshProfileDelete(name)
+        delete meshProfiles[name]
+        meshActiveProfile = ''
+        meshShowSetup = Object.keys(meshProfiles).length === 0
+        renderMeshProfileSelect()
+        const next = Object.keys(meshProfiles).sort()[0]
+        if (next) {
+          meshActiveProfile = next
+          await window.cfpilot.meshProfileSelect(next)
+          applyMeshSaved(meshProfiles[next])
+          renderMeshProfileSelect()
+        } else {
+          clearMeshConfigForm()
+        }
+        log(`已删除网络“${name}”。`, 'ok')
+      } catch (err) {
+        log('删除失败：' + (err instanceof Error ? err.message : String(err)), 'err')
+      }
+    })
+
+    $('meshProfileSelect')?.addEventListener('change', async () => {
+      if (meshTransition()) return
+      if (meshRunning) { renderMeshProfileSelect(); return }
+      const name = $sel('meshProfileSelect')?.value || ''
+      meshActiveProfile = name
+      meshShowSetup = false
+      if (name && meshProfiles[name]) applyMeshSaved(meshProfiles[name])
+      renderMeshProfileSelect()
+      if (!name || !(await meshVariantReady)) return
+      try { await window.cfpilot.meshProfileSelect(name) } catch { /* 服务未就绪时保留本机选择 */ }
+    })
+
+    $('btnMeshCopyInvite')?.addEventListener('click', () => {
+      const out = document.getElementById('meshInviteOut') as HTMLTextAreaElement | null
+      const value = (out?.value || '').trim()
+      if (!value) { log('还没有可复制的邀请链接。', 'warn'); return }
+      copy(value)
+      log('邀请链接已复制。', 'ok')
+    })
+
+    renderMeshProfileSelect()
+    void refreshMeshProfiles()
+
+    void refreshRelayIpPick()
+
+    // ---- 服务器中继（UDP）部署闭环 ----
+    // 面板生成服务器端安装命令（令牌先在这里生成，服务器 --init 原样复用），
+    // 再把服务器 --init 的输出整段粘回来，自动回填 NodeId / 地址 / 令牌。
+    // 这样「面板里的三项」与「服务器上的实际配置」不可能对不上。
+    $('btnMeshRelayDeployCmd')?.addEventListener('click', () => {
+      const mode = ($sel('meshRelayServerMode')?.value || 'token') === 'blind' ? 'blind' : 'token'
+      const addr = ($('meshRelayServerAddr')?.value || '').trim()
+      try {
+        let token = ($('meshRelayServerToken')?.value || '').trim()
+        if (mode === 'token' && token.length < 8) {
+          token = randomRelayToken()
+          const el = $('meshRelayServerToken')
+          if (el) el.value = token
+        }
+        const script = buildRelayDeployScript({ mode, addr, token })
+        const out = document.getElementById('meshRelayDeployOut') as HTMLTextAreaElement | null
+        if (out) {
+          out.value = script
+          out.hidden = false
+        }
+        log('已生成服务器部署命令：粘到服务器 root shell 执行，再把输出里的 NodeId 粘回「粘贴部署输出回填」', 'ok')
+      } catch (err) {
+        log('生成部署命令失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
+      }
+    })
+
+    $('btnMeshRelayFillFromInit')?.addEventListener('click', () => {
+      const src = (document.getElementById('meshRelayInitOut') as HTMLTextAreaElement | null)?.value || ''
+      const parsed = parseRelayInitOutput(src)
+      if (!parsed.nodeId && !parsed.addr && parsed.token === undefined) {
+        log('没解析到 MOBIHOP_RELAY_NODE_ID=… 行：请把服务器上 --init 的输出整段粘过来', 'warn')
+        return
+      }
+      if (parsed.nodeId) { const el = $('meshRelayServerId'); if (el) el.value = parsed.nodeId }
+      if (parsed.addr) { const el = $('meshRelayServerAddr'); if (el) el.value = parsed.addr }
+      if (parsed.token !== undefined) { const el = $('meshRelayServerToken'); if (el) el.value = parsed.token }
+      log(
+        '已回填中继配置：' +
+          (parsed.nodeId ? ' 节点 ID ' + parsed.nodeId : '') +
+          (parsed.addr ? ' 地址 ' + parsed.addr : '') +
+          (parsed.token !== undefined ? ' 令牌' : '') +
+          '（保存后重新启动组网生效）',
+        'ok'
+      )
+    })
+
+    $sel('meshRelayServerMode')?.addEventListener('change', () => {
+      const blind = ($sel('meshRelayServerMode')?.value || 'token') === 'blind'
+      // 盲中继不带令牌：禁用而不是清空，切回令牌模式时用户填过的值还在。
+      const el = $('meshRelayServerToken')
+      if (el) el.disabled = blind
+    })
+  }
+
+  function collectMeshConfig(): Record<string, unknown> {
+    return {
+      nodeId: ($('meshNodeId')?.value || '').trim(),
+      tunnelPrivate: localStorage.getItem('cfpilot-mesh-tunnel-priv') || '',
+      identitySeed: localStorage.getItem('cfpilot-mesh-identity-seed') || '',
+      // ⚠️ 键必须是 networkName（Go 字段 NetworkName，JSON 解码按字段名忽略大小写匹配）。
+      // 早前写成 network，解码后 NetworkName 为空 —— 网络名被静默忽略，
+      // 不同网络只要 PSK 相同就会互相发现（失去按网络名隔离的意义）。
+      networkName: ($('meshNetwork')?.value || '').trim(),
+      psk: ($('meshPsk')?.value || '').trim(),
+      virtualIp: ($('meshVirtualIp')?.value || '').trim(),
+      listen: ($('meshListen')?.value || '').trim(),
+      tunName: ($('meshTunName')?.value || '').trim(),
+      relayDomain: ($('meshRelayDomain')?.value || '').trim(),
+      relayRoom: ($('meshRelayRoom')?.value || '').trim(),
+      relayConnectIp: ($('meshRelayConnectIp')?.value || '').trim(),
+      enableDegrade: ($('meshEnableDegrade') as HTMLInputElement | null)?.checked !== false,
+      disablePunch: ($('meshEnablePunch') as HTMLInputElement | null)?.checked === false,
+      // 路由器端口映射：默认关闭（会向网关发请求），只在用户显式打开时启用。
+      enablePortMap: ($('meshEnablePortMap') as HTMLInputElement | null)?.checked === true,
+      // 云监测台上报：*monitor* 键与输入框 id 对应（本地保存后能按命名约定恢复）；
+      // *monitoring* 是交给 Go mesh.Config 的字段名（默认关闭，留空即不上报）。
+      monitorEndpoint: ($('meshMonitorEndpoint')?.value || '').trim(),
+      monitorToken: ($('meshMonitorToken')?.value || '').trim(),
+      monitorInterval: ($('meshMonitorInterval')?.value || '').trim(),
+      monitorAlias: ($('meshMonitorAlias')?.value || '').trim(),
+      monitoringEndpoint: ($('meshMonitorEndpoint')?.value || '').trim(),
+      monitoringToken: ($('meshMonitorToken')?.value || '').trim(),
+      monitoringIntervalMs: Math.max(5, Number($('meshMonitorInterval')?.value || 30)) * 1000,
+      monitoringAlias: ($('meshMonitorAlias')?.value || '').trim(),
+      // 服务器中继（兜底）：三项齐全才启用；Go 字段 RelayServers。
+      relayServerId: ($('meshRelayServerId')?.value || '').trim(),
+      relayServerAddr: ($('meshRelayServerAddr')?.value || '').trim(),
+      relayServerToken: ($('meshRelayServerToken')?.value || '').trim(),
+      relayServerMode: ($sel('meshRelayServerMode')?.value || 'token'),
+      relayServers: (() => {
+        const id = ($('meshRelayServerId')?.value || '').trim()
+        const addr = ($('meshRelayServerAddr')?.value || '').trim()
+        const token = ($('meshRelayServerToken')?.value || '').trim()
+        const blind = ($sel('meshRelayServerMode')?.value || 'token') === 'blind'
+        // 盲中继只需 ID + 地址（令牌留空）：Go 侧 RelayServerConfig.Blind 会让注册改带 room_tag。
+        if (blind) return id && addr ? [{ nodeId: id, addr, blind: true }] : []
+        return id && addr && token ? [{ nodeId: id, addr, token }] : []
+      })(),
+      peers: meshPeers.map((peer) => ({ ...peer })),
+    }
+  }
+
+  function renderMeshPeers(): void {
+    const el = document.getElementById('peerList')
+    if (!el) return
+    if (meshPeers.length === 0) { el.textContent = '暂无对端'; return }
+    el.innerHTML = meshPeers.map((p, i) =>
+      `<div style="padding:var(--space-1) 0;border-bottom:1px solid var(--border)">` +
+      `<code>${escapeHtml(p.nodeId)}</code> ${escapeHtml(p.name || '')} ${escapeHtml(p.addr)} ${escapeHtml(p.virtualIp)} ` +
+      `<a href="#" data-peer-del="${i}" style="color:var(--err)">删除</a></div>`
+    ).join('')
+    el.querySelectorAll('[data-peer-del]').forEach((a) => {
+      a.addEventListener('click', (ev) => {
+        ev.preventDefault()
+        const idx = Number((a as HTMLElement).dataset.peerDel)
+        meshPeers.splice(idx, 1)
+        renderMeshPeers()
+      })
+    })
+  }
 
   /** 最近一次盲中继部署结果（供「填入组网配置」跨页回填） */
   let lastEdgeDeploy: { workerUrl?: string; wssEndpoint?: string; monitorToken?: string } | null = null
@@ -6637,6 +9016,123 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     })
   }
 
+  /** 候选来源选择：三个来源可同时勾选，勾中的合并去重后一起测。 */
+  interface SourcePick {
+    /** 网段采样（按权重在 CF 网段取址） */
+    sample: boolean
+    /** 已勾选的数据源清单 ID（顺序即用户勾选顺序） */
+    list: string[]
+    /** 自定义列表（手填 / 导入 / 从链接导入） */
+    custom: boolean
+  }
+
+  function readSourcePick(): SourcePick {
+    const pressed = (id: string): boolean =>
+      document.getElementById(id)?.getAttribute('aria-pressed') === 'true'
+    return { sample: pressed('chipSample'), list: sourceListIds, custom: pressed('chipCustom') }
+  }
+
+  /** 展开 / 收起「自定义列表的地址」输入区（结构不变，只切换显隐）。 */
+  function setCustomExpanded(open: boolean): void {
+    const box = document.getElementById('customSourceBox')
+    const toggle = document.getElementById('customSourceToggle')
+    if (box) box.hidden = !open
+    if (toggle) toggle.setAttribute('aria-expanded', String(open))
+  }
+
+  /** 胶囊上的计数与底部明细：让「勾了什么、会产生多少候选」一眼可见。 */
+  function renderSourceChipState(): void {
+    const count = document.getElementById('chipSourceListCount')
+    if (count) count.textContent = sourceListIds.length > 0 ? '×' + sourceListIds.length : ''
+    const customCount = document.getElementById('chipCustomCount')
+    if (customCount) customCount.textContent = customCandidateCount > 0 ? String(customCandidateCount) : ''
+  }
+
+  /**
+   * 候选来源明细行：勾了哪些来源、各自的规模。
+   *
+   * 只陈述事实（个数与名称），不评价哪种更好 —— 好坏由结果表的实测数字说明。
+   */
+  async function refreshSourceChipsDetail(): Promise<void> {
+    const el = document.getElementById('sourceChipsDetail')
+    if (!el) return
+    const pick = readSourcePick()
+    const parts: string[] = []
+    if (pick.sample) {
+      const sample = (document.getElementById('optSample') as HTMLInputElement | null)?.value || ''
+      parts.push('<span>网段采样 <b>' + escapeHtml(sample) + '</b> 个</span>')
+    }
+    if (pick.list.length > 0) {
+      // 勾选后立刻预取个数：开始优选之前就能看到规模，不用等结果出来才发现清单很大。
+      const known = pick.list.filter((id) => typeof sourceListCounts[id] === 'number')
+      const total = known.reduce((sum, id) => sum + (sourceListCounts[id] || 0), 0)
+      const suffix =
+        known.length === pick.list.length
+          ? ' · ' + total + ' 个'
+          : known.length > 0
+            ? ' · 已取回 ' + total + ' 个'
+            : '（数量待取回）'
+      parts.push('<span>清单 <b>' + escapeHtml(sourceListNames.join('、')) + '</b>' + suffix + '</span>')
+    }
+    if (pick.custom) {
+      parts.push('<span>自定义 <b>' + customCandidateCount + '</b> 个</span>')
+    }
+    if (parts.length === 0) {
+      el.innerHTML = '<span>至少勾选一种来源，否则没有候选可测</span>'
+      return
+    }
+    el.innerHTML = parts.join('')
+  }
+
+  /**
+   * 预取清单规模：勾选清单后立刻取回并计数。
+   *
+   * 只取个数，原文不回传界面；真正参与优选的地址仍由后端在开始优选时重新拉取。
+   * 来源较多或网络慢时这步可能花几秒，期间明细行显示「数量待取回」。
+   */
+  async function previewSourceLists(): Promise<void> {
+    const ids = sourceListIds.slice()
+    const seq = ++sourcePreviewSeq
+    if (ids.length === 0) {
+      sourceListCounts = {}
+      void refreshSourceChipsDetail()
+      return
+    }
+    log('正在取回 ' + ids.length + ' 份清单并计数…', 'info')
+    try {
+      const res = await window.cfpilot.previewSources(ids)
+      if (seq !== sourcePreviewSeq) return
+      const rows = Array.isArray(res.sources) ? res.sources : []
+      const counts: Record<string, number> = {}
+      const names: string[] = []
+      for (const row of rows) {
+        if (row.name) names.push(row.name)
+        if (row.error) {
+          log('清单「' + row.name + '」取回失败：' + row.error, 'warn')
+        } else {
+          counts[row.id] = row.count
+          log('清单「' + row.name + '」：' + row.count + ' 个地址', 'info')
+        }
+      }
+      sourceListCounts = counts
+      if (names.length === sourceListIds.length) sourceListNames = names
+      if (res.ok) {
+        log(
+          '清单 ' + ids.length + ' 份，共 ' + (res.total ?? 0) + ' 个地址（去重后 ' + (res.unique ?? 0) + ' 个）',
+          'ok'
+        )
+        log('开始优选时会重新拉取清单，以当时的内容为准', 'info')
+      } else {
+        log('清单没有取到地址：' + (res.error || '来源可能已失效'), 'warn')
+      }
+      renderSourceChipState()
+    } catch (err) {
+      if (seq !== sourcePreviewSeq) return
+      log('取回清单失败：' + (err instanceof Error ? err.message : String(err)), 'warn')
+    }
+    void refreshSourceChipsDetail()
+  }
+
   /** 读当前候选文本框的内容 */
   function candidateText(): string {
     const el = document.getElementById('optCandidateText') as HTMLTextAreaElement | null
@@ -6654,11 +9150,17 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     const raw = candidateText().trim()
     if (!raw) {
       hint.textContent = '粘贴或导入后这里会显示识别结果。'
+      customCandidateCount = 0
+      renderSourceChipState()
+      void refreshSourceChipsDetail()
       return
     }
     try {
       // 通用解析器同时接受 IP 与域名；反代链路那个只数 IPv4 的接口不再用于预览
       const res = await window.cfpilot.parseScanCandidates(raw)
+      customCandidateCount = res.count
+      renderSourceChipState()
+      void refreshSourceChipsDetail()
       if (res.over) {
         hint.textContent =
           '已识别 ' + res.count + ' 个候选（IP 或域名），超过上限 ' + (res.limit || 0) + ' 个 —— 请分批'
@@ -6671,29 +9173,63 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
   }
 
   function bindCandidateSource(): void {
-    const modeSel = document.getElementById('optSourceMode') as HTMLSelectElement | null
     const box = document.getElementById('customSourceBox')
+    const toggle = document.getElementById('customSourceToggle') as HTMLButtonElement | null
     const text = document.getElementById('optCandidateText') as HTMLTextAreaElement | null
 
     const syncBox = (): void => {
-      sourceMode = modeSel && modeSel.value === 'custom' ? 'custom' : 'default'
-      if (box) box.hidden = sourceMode !== 'custom'
-      const custom = sourceMode === 'custom'
-      // 采样预算类参数只在「默认（网段采样）」下被消费：后端 scan_routes.go
-      // 仅在 len(candidates)==0 时调用 sampleCandidates，自定义列表时静默忽略。
-      // 置灰比让用户填了却没反应更诚实；用 .disabled 属性，切回默认可恢复。
+      const pick = readSourcePick()
+      // 采样预算类参数只在真的追加了网段采样时被消费：后端在
+      // 「没给候选」或「要求合并采样」时才调用 sampleCandidates。
+      // 置灰比让用户填了却没反应更诚实；用 .disabled 属性，勾回来可恢复。
       ;['optSample', 'optFamily'].forEach((id) => {
         const el = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null
         if (!el) return
-        el.disabled = custom
-        el.closest('.field')?.classList.toggle('is-disabled', custom)
+        el.disabled = !pick.sample
+        el.closest('.field')?.classList.toggle('is-disabled', !pick.sample)
       })
       const hint = document.getElementById('srcModeParamsHint')
-      if (hint) hint.hidden = !custom
+      if (hint) hint.hidden = pick.sample
       const expHint = document.getElementById('expModeHint')
-      if (expHint) expHint.hidden = !custom
+      if (expHint) expHint.hidden = pick.sample
+      // 勾了自定义列表但输入框还收着：自动展开，不然用户看不到自己勾了什么
+      if (pick.custom && box && box.hidden) setCustomExpanded(true)
+      void refreshSourceChipsDetail()
     }
-    modeSel?.addEventListener('change', syncBox)
+    toggle?.addEventListener('click', () => setCustomExpanded(box?.hidden !== false))
+    ;['chipSample', 'chipSourceList', 'chipCustom'].forEach((id) => {
+      document.getElementById(id)?.addEventListener('click', (ev) => {
+        const chip = ev.currentTarget as HTMLElement
+        const next = chip.getAttribute('aria-pressed') !== 'true'
+        chip.setAttribute('aria-pressed', String(next))
+        // 「数据源清单」胶囊点开时进弹窗挑来源；取消勾选时清空已有选择
+        if (id === 'chipSourceList') {
+          if (next) openSourceListModal()
+          else {
+            sourceListIds = []
+            sourceListNames = []
+            sourceListCounts = {}
+            // 作废在途的预取结果，免得取消勾选后又被写回来
+            sourcePreviewSeq++
+          }
+        }
+        renderSourceChipState()
+        syncBox()
+      })
+    })
+    // 上次这组清单确实跑得更快时恢复当时的勾选；没有记录就保持默认（只有网段采样）
+    const stored = loadStoredSourcePick()
+    if (stored && stored.list.length > 0) {
+      sourceListIds = stored.list
+      sourceListNames = stored.listNames
+      document.getElementById('chipSourceList')?.setAttribute('aria-pressed', 'true')
+      document.getElementById('chipSample')?.setAttribute('aria-pressed', String(stored.sample))
+      document.getElementById('chipCustom')?.setAttribute('aria-pressed', String(stored.custom))
+      log('沿用上次的候选来源：' + stored.listNames.join('、'), 'ok')
+      // 一启动就取回这批清单的数量：用户不必先跑一轮才知道规模。
+      void previewSourceLists()
+    }
+    renderSourceChipState()
     syncBox()
 
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -6769,8 +9305,9 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       }
       sourceListBody.innerHTML = list
         .map((s) =>
-          '<label data-src-row="' + escapeHtml(s.name) + '" style="display:flex;align-items:center;gap:8px;padding:5px 2px;cursor:pointer">' +
-          '<input type="checkbox" data-src-id="' + escapeHtml(s.id) + '" />' +
+          '<label data-src-row="' + escapeHtml(s.name) + '" style="display:flex;align-items:center;gap:var(--space-2);padding:var(--space-1) var(--space-1);cursor:pointer">' +
+          '<input type="checkbox" data-src-id="' + escapeHtml(s.id) + '" data-src-name="' + escapeHtml(s.name) + '"' +
+          (sourceListIds.includes(s.id) ? ' checked' : '') + ' />' +
           '<span>' + escapeHtml(s.name) + '</span></label>'
         )
         .join('')
@@ -6780,14 +9317,31 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       updateSourceListCount()
     }
 
-    const closeSourceListModal = (): void => {
+    // 弹窗有两种去处：
+    //   · 来源胶囊打开的（intoBox=false）→ 选中的来源成为「数据源清单」这路来源，
+    //     与网段采样、自定义列表并列合并，不改动输入框内容；
+    //   · 「加载数据源清单」按钮打开的（intoBox=true）→ 清单原文填进输入框，
+    //     用户可以看到、编辑原文，这是老路径，保留不动。
+    let sourceListIntoBox = false
+
+    const closeSourceListModal = (fromCancel = false): void => {
       if (sourceListMask) sourceListMask.hidden = true
+      // 胶囊点开后又取消：没有选任何来源时不能停在高亮态，否则勾着却什么都不测
+      if (fromCancel && sourceListIds.length === 0) {
+        document.getElementById('chipSourceList')?.setAttribute('aria-pressed', 'false')
+      }
+      renderSourceChipState()
     }
 
-    const openSourceListModal = (): void => {
+    const openSourceListModal = (intoBox = false): void => {
+      sourceListIntoBox = intoBox
       if (sourceListMask) sourceListMask.hidden = false
       const search = document.getElementById('sourceListSearch') as HTMLInputElement | null
       if (search) search.value = ''
+      const title = document.getElementById('sourceListModalTitle')
+      if (title) title.textContent = intoBox ? '加载数据源清单到输入框' : '选择数据源清单'
+      const apply = document.getElementById('btnSourceListApply')
+      if (apply) apply.textContent = intoBox ? '加载所选来源' : '加入候选来源'
       if (sourceListBody) sourceListBody.innerHTML = '<p class="country-empty">（正在加载数据源…）</p>'
       void (async () => {
         try {
@@ -6817,10 +9371,10 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     }
     document.getElementById('btnSourceListAll')?.addEventListener('click', () => setAllSources(true))
     document.getElementById('btnSourceListNone')?.addEventListener('click', () => setAllSources(false))
-    document.getElementById('btnSourceListClose')?.addEventListener('click', closeSourceListModal)
-    document.getElementById('btnSourceListCancel')?.addEventListener('click', closeSourceListModal)
+    document.getElementById('btnSourceListClose')?.addEventListener('click', () => closeSourceListModal(true))
+    document.getElementById('btnSourceListCancel')?.addEventListener('click', () => closeSourceListModal(true))
     sourceListMask?.addEventListener('click', (ev) => {
-      if (ev.target === sourceListMask) closeSourceListModal()
+      if (ev.target === sourceListMask) closeSourceListModal(true)
     })
 
     document.getElementById('btnSourceListApply')?.addEventListener('click', () => {
@@ -6828,11 +9382,32 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         ? Array.from(sourceListBody.querySelectorAll<HTMLInputElement>('input[data-src-id]:checked'))
         : []
       const ids = boxes.map((box) => box.getAttribute('data-src-id') || '').filter(Boolean)
+      const names = boxes.map((box) => box.getAttribute('data-src-name') || box.getAttribute('data-src-id') || '')
       const hint = document.getElementById('candidateHint')
       if (ids.length === 0) {
         if (hint) hint.textContent = '请先勾选至少一个数据源。'
         return
       }
+
+      // 胶囊路径：只记录「用哪几份清单」，候选由后端在优选时拉取并合并，
+      // 不进输入框 —— 用户不必为了用清单而先看懂这个输入框。
+      if (!sourceListIntoBox) {
+        sourceListIds = ids
+        sourceListNames = names
+        document.getElementById('chipSourceList')?.setAttribute('aria-pressed', 'true')
+        renderSourceChipState()
+        syncBox()
+        closeSourceListModal()
+        log('候选来源加入 ' + ids.length + ' 份数据源清单', 'ok')
+        void previewSourceLists()
+        // 从对比面板点进来的：挑完立刻按当前参数重跑，用户只需点一次
+        if (pendingRerunAfterPick) {
+          pendingRerunAfterPick = false
+          document.getElementById('btnScan')?.click()
+        }
+        return
+      }
+
       if (hint) hint.textContent = '正在拉取 ' + ids.length + ' 个数据源清单…'
       closeSourceListModal()
       void (async () => {
@@ -6843,10 +9418,10 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
             return
           }
           if (text) text.value = res.raw
-          if (modeSel) {
-            modeSel.value = 'custom'
-            syncBox()
-          }
+          // 填进输入框的地址算「自定义列表」这路来源，必须勾上才参与优选
+          document.getElementById('chipCustom')?.setAttribute('aria-pressed', 'true')
+          renderSourceChipState()
+          syncBox()
           await refreshCandidateHint()
           log('已从 ' + (res.selected || ids.length) + ' 个数据源加载 ' + res.count + ' 个候选', 'ok')
           if ((res.dropped || 0) > 0) {
@@ -6863,7 +9438,14 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       })()
     })
 
-    document.getElementById('btnLoadSourceList')?.addEventListener('click', openSourceListModal)
+    // 对比面板的「用数据源清单再跑一次」直接打开选择器（不进输入框）
+    openSourcePickerForCompare = () => openSourceListModal(false)
+
+    document.getElementById('btnLoadSourceList')?.addEventListener('click', () => openSourceListModal(true))
+    document.getElementById('btnSourceListManage')?.addEventListener('click', () => {
+      closeSourceListModal()
+      switchPage('sources')
+    })
   }
 
   /** 渲染反代体检结果表 */
@@ -6990,12 +9572,11 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
           log('请填写 UUID，或点「从面板读取」', 'warn')
           return
         }
-        // 候选来源为「默认」时用内置清单（随版本发布），不需要用户填任何东西；
-        // 选「自定义列表」时才要求有内容。
-        const useBuiltin = sourceMode === 'default'
+        // 反代优选走内置 Proxy IP 源，与「候选来源」胶囊无关：
+        // 勾了自定义列表又没内容时才算配置错误，否则一律用内置源。
         const raw = candidateText().trim()
-        if (!useBuiltin && !raw) {
-          log('候选来源选了「自定义列表」但内容为空：请粘贴/导入 IP，或切回「默认」用内置清单', 'warn')
+        if (readSourcePick().custom && !raw) {
+          log('勾选了「自定义列表」但地址为空：请粘贴 / 导入 IP，或取消这个来源改用内置 Proxy IP 源', 'warn')
           return
         }
 
@@ -7014,7 +9595,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
             rounds: Number($('optRelayRounds').value) || 2,
             top: Number($('optRelayTop').value) || 10,
             timeoutMs: Number($('optRelayTimeout').value) || 12000,
-            candidates: useBuiltin ? '' : raw,
+            candidates: readSourcePick().custom ? raw : '',
             // 校验网址：留空 = 用内置清单；填了会先由后端剔除非 CF 网段网址
             verifyHosts: ((document.getElementById('optRelayVerifyHosts') as HTMLTextAreaElement | null)?.value || '')
               .split(/\r?\n|,/)
@@ -7230,7 +9811,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       return
     }
     const parts: string[] = []
-    if (version) parts.push(`<b>📋 ${escapeHtml(version)} 更新内容</b><br>`)
+    if (version) parts.push(`<b><svg class="icon" aria-hidden="true"><use href="#icon-list"></use></svg> ${escapeHtml(version)} 更新内容</b><br>`)
     for (const raw of body.split('\n')) {
       const line = escapeHtml(raw.trim())
       if (!line) {
@@ -7536,17 +10117,28 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       // 现在这个值来自后端对**当前账号**的实时查询（Worker 绑定 / workers.dev 兜底），
       // 每次「检查部署状态」都会覆盖一次，用户看到的就是当前账号真实的节点域名。
       const hostInput = document.getElementById('dataHost') as HTMLInputElement | null
-      const nodeHost = (status as { nodeHost?: string; nodeHostSource?: string; nodeHostWarning?: string }).nodeHost ?? ''
-      const nodeHostSource = (status as { nodeHostSource?: string }).nodeHostSource ?? ''
-      const nodeHostWarning = (status as { nodeHostWarning?: string }).nodeHostWarning ?? ''
-      if (hostInput && nodeHost) {
+      const nodeHost = status.nodeHost ?? ''
+      const nodeHostSource = status.nodeHostSource ?? ''
+      const nodeHostWarning = status.nodeHostWarning ?? ''
+      const hostTip = document.getElementById('dataHostHint')
+      if (hostInput && nodeHost && isUsableNodeHostSource(nodeHostSource)) {
+        // 只有平台确认已绑定的自定义域名才能回填。pages.dev / workers.dev
+        // 是平台生产域名，填进来会被部署当成自定义域名做 Zone 预检，直接报错。
         hostInput.value = nodeHost
-        const hostTip = document.getElementById('dataHostHint')
         if (hostTip) {
           hostTip.textContent = '来源：' + nodeHostSource + '（每次「检查部署状态」都会按平台实际绑定刷新）'
         }
+      } else if (hostInput && nodeHost) {
+        // 没有可用的自定义域名时清掉残留的生产域名（旧版本会自动填入 pages.dev）。
+        // 用户自己填的自定义域名保持不动，只给提示。
+        if (isProductionHostname(hostInput.value)) hostInput.value = ''
+        if (hostTip) {
+          hostTip.textContent = nodeHostWarning
+            ? '⚠ ' + nodeHostWarning.replace(/\n/g, ' ')
+            : '节点暂时使用 Pages 生产域名 ' + nodeHost + '；该域名不能填进此框，留空即可。自定义域名需先在 Cloudflare 绑定。'
+        }
       } else if (hostInput && nodeHostWarning) {
-        const hostTip = document.getElementById('dataHostHint')
+        if (isProductionHostname(hostInput.value)) hostInput.value = ''
         if (hostTip) {
           hostTip.textContent = '⚠ ' + nodeHostWarning.replace(/\n/g, ' ')
         }
@@ -7614,8 +10206,25 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       // 部署实例：项目名（检查时才知道的更准）+ 部署时间
       const instanceText =
         (status.controlProject || '?') + ' / ' + (status.dataProject || '?') +
-        (status.at ? '（' + status.at + '）' : '')
+        (status.at ? '（' + status.at + '）' : '') +
+        (status.panelCustomUrl
+          ? ' · 面板 ' + status.panelCustomUrl
+          : status.controlHost
+            ? ' · 面板 https://' + status.controlHost
+            : '')
       renderDeployInstance(instanceText, true)
+
+      // 控制面自定义域名：已生效才显示为「面板地址」；
+      // initializing / 读取失败只给警告，绝不冒充「未绑定」。
+      if (status.controlCustomDomain) {
+        log('控制面自定义域名已生效：https://' + status.controlCustomDomain, 'ok')
+      }
+      if (status.controlHostWarning) {
+        log('⚠ ' + status.controlHostWarning.replace(/\n/g, ' '), 'warn')
+      }
+      if (status.phase === 'domain-pending') {
+        log('⚠ 数据面域名还未确认生效：重跑同一 KV 会从确认阶段继续，不会重复上传。', 'warn')
+      }
 
       if (status.state === 'latest') {
         setBtn('重新部署', false)
@@ -7706,7 +10315,11 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     window.cfpilot.onDeployStatus((event) => {
       const s = event as CFPilotDeployStatus & DeployStatusLike
       if (typeof s.ok === 'boolean') {
-        log(s.ok ? '── 部署成功（详细信息见上方汇总）──' : '── 部署失败 ──', s.ok ? 'ok' : 'err')
+        let text = s.ok ? '── 部署成功（详细信息见上方汇总）──' : '── 部署失败 ──'
+        if (s.purpose === 'panel-password') {
+          text = s.ok ? '✅ 面板密码已更新' : '── 修改面板密码失败（原因见上方日志）──'
+        }
+        log(text, s.ok ? 'ok' : 'err')
         // 部署真正结束：解锁「开始部署」按钮（异步受理期间它一直置灰）
         markDeploySettled()
         // 部署结束后运行状态会过时（版本、项目名都变了），静默刷新一次
@@ -7732,6 +10345,12 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
       // 直接读 payload.entries.length 会抛 TypeError，进度条门控就一直关不掉
       // （之后回填 / 部署的日志又来改进度条）。收尾放在最前面，无论后面怎样都生效。
       const entries = Array.isArray(payload && payload.entries) ? payload.entries : []
+      // 用户停止：不渲染结果、不刷新历史，进度条停在「已停止」。
+      if (payload && payload.canceled) {
+        showScanCanceled()
+        return
+      }
+      setScanRunningUI(false)
       // 优选结束 → 总进度条收尾到 100%。
       //
       // ⚠️ 早前只有**失败**路径会调 `finishScanProgress`，成功时进度条永远停在
@@ -8082,7 +10701,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
         '<td>' + srcEsc(s.type) + '</td>' +
         '<td style="max-width:220px;word-break:break-all">' + srcEsc(s.url || s.query || '—') +
         (s.url ? '' : '<br><span class="muted">上限 ' + (s.maxResults || 200) + '</span>') + '</td>' +
-        '<td>' + (s.enabled ? '✅' : '⏸') + '</td>' +
+        '<td>' + (s.enabled ? '启用' : '暂停') + '</td>' +
         '<td>' + s.intervalHours + '</td>' +
         '<td>' + srcTime(s.lastSyncAt) + '</td>' +
         '<td>' + state + '</td>' +
@@ -8157,11 +10776,11 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     $text('srcPoolEmpty').hidden = true
     tbody.innerHTML = slice.map((c) => {
       const light = c.lightCheck
-        ? (c.lightCheck.tcpOk && c.lightCheck.tlsOk ? '✅ ' + (c.lightCheck.tlsMs || 0) + 'ms' : '❌')
+        ? (c.lightCheck.tcpOk && c.lightCheck.tlsOk ? '✓ ' + (c.lightCheck.tlsMs || 0) + 'ms' : '✗')
         : '未测'
       const full = c.fullTest && c.fullTest.wsOk
-        ? '✅ ' + (c.fullTest.speedMBps || 0).toFixed(1) + ' MB/s ' + (c.fullTest.colo || '')
-        : (c.fullTest && c.fullTest.wsOk === false ? '❌' : '—')
+        ? '✓ ' + (c.fullTest.speedMBps || 0).toFixed(1) + ' MB/s ' + (c.fullTest.colo || '')
+        : (c.fullTest && c.fullTest.wsOk === false ? '✗' : '—')
       return '<tr>' +
         '<td><input type="checkbox" data-src-key="' + srcEsc(c.key) + '"' + (srcSelected.has(c.key) ? ' checked' : '') + ' /></td>' +
         '<td><code>' + srcEsc(c.key) + '</code></td>' +
@@ -8469,6 +11088,12 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
 
   document.addEventListener('DOMContentLoaded', async () => {
     bindSourcesPage()
+    // 内核版本下拉框：**按需**拉取（不联网也能部署，只是只有「最新」一项）。
+    const kernelSelEl = document.getElementById('deployKernelVersion') as HTMLSelectElement | null
+    if (kernelSelEl) {
+      kernelSelEl.addEventListener('mousedown', () => { void loadKernelOptions() })
+      kernelSelEl.addEventListener('focus', () => { void loadKernelOptions() })
+    }
     document.getElementById('nav')!.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest('button[data-page]') as HTMLElement | null
       if (btn) switchPage(btn.dataset.page!)
@@ -8675,6 +11300,7 @@ import { buildRelayDeployScript, parseRelayInitOutput, randomRelayToken } from '
     safeBind('表格拖曳', bindTableResizers)
     safeBind('候选来源', bindCandidateSource)
     safeBind('反代优选', bindRelay)
+    safeBind('家宽优选', bindResidential)
     safeBind('优选历史', bindHistory)
     safeBind('实验性设置', bindExperimental)
     safeBind('自适应对照', bindAdaptiveEffect)

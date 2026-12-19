@@ -15,6 +15,7 @@ CFPilot 本地真连接优选器 —— 用你自己的 Worker 域名做 SNI/Hos
   ${NAME} scan [选项]        执行三阶优选扫描
   ${NAME} scan compare      双栈对照报告（IPv4 vs IPv6，同参数跑两轮）
   ${NAME} scan relay        反代入口候选的出站体检（从 Worker 内部发起）
+  ${NAME} scan residential  家宽出口候选体检（SOCKS5/HTTP 握手 + 出口 ASN 复核 + 测速）
   ${NAME} scan serve [选项]   启动本地桥接服务（HTTP 接口，供脚本驱动扫描）
   ${NAME} scan ips [选项]     打印 Cloudflare 官方网段
   ${NAME} --help             显示帮助
@@ -114,6 +115,7 @@ scan 选项:
   --ip-url <链接>        使用远程 IP 列表（http/https，上限 2MB，与 --ip-file 二选一）
   --from-pool            从本地外部候选池分层取样（默认关闭，关闭时行为完全不变）
                          池由 cfpilot source sync 长期积累；取样只取端口 == --port 的条目
+                         配合 --isp 时优先取同运营商 / 通用的来源，名额不足再补其它运营商
   --pool-sample <n>      --from-pool 的取样上限，默认 200（不会放大测速并发）
   --max-latency <ms>     阶段一 TCP 延迟上限，默认 0（不限）
   --tls-timeout <ms>     阶段一 TLS 握手超时，默认 2000
@@ -122,6 +124,11 @@ scan 选项:
                          带 --countries 时自动放大到 max(120*4, 500)
   --speed-limit <n>      进入测速的候选数，默认 30
   --speed-bytes <n>      测速字节数，默认 5242880
+  --expand <n>           邻域扩样：从结果所在 /24 再取 n 个邻居重测，默认 32
+                         路由按前缀聚合，同一 /24 的快 IP 邻居往往也快；0 = 关闭
+  --expand-per-network <n>
+                         每个 /24 扩几个邻居，默认 8
+  --no-expand            关闭邻域扩样（--ip-file / --ip-url 显式列表本身就自动关闭）
   --timeout <ms>         阶段一超时，默认 1200
   --neutral-sampling     中性采样：忽略网段权重、按网段大小等比抽取
                          （选国家筛选时会自动启用；只保留 TCP 层不可达的网段）
@@ -135,13 +142,14 @@ scan 选项:
   --no-verify-ws-path    跳过「真实 WS 路径 101」这项额外校验
   --seed <n>             采样随机种子。默认每次随机 —— 保证每次探索不同的 IP 子集
                           （写死种子会让每次跑都测同一批 IP，抽到劣质段就永远测不出好 IP）
-                          显式指定则固定、结果可复现（排查 / 对比时用）
+                         显式指定则固定，结果与扩样邻居都可复现（排查 / 对比时用）
 
   自适应采样（实验性，默认关闭）:
   --adaptive             开启「按网络档案自适应网段权重」
                           网段可用性因网络而异：按本机网络档案的历史成败调整采样权重，
                           不同档案的历史互不混用（档案存在 ~/.cfpilot/network-profiles.json）
   --isp <code>           运营商：ct 电信 / cu 联通 / cm 移动 / other，默认 other
+                         --from-pool 时用于优先同运营商来源；--adaptive 时写入网络档案
   --region <name>        地区（粗粒度即可，如「福建」），可留空
   --access <type>        接入类型：fixed 固定宽带 / mobile 移动网络，默认 fixed
   --explore-rate <pct>   探索预算比例（5~100），默认 20
@@ -258,4 +266,50 @@ ${NAME} scan relay —— 反代入口（ProxyIP 池）候选的出站体检
 示例:
   ${NAME} scan relay --file docs/relay-ip-candidates.csv \\
     --host data.example.com --ws-path /xxxx --uuid 00000000-0000-0000-0000-000000000000
+`
+
+/**
+ * `scan residential` 的帮助 —— 家宽出口（链式代理）候选体检。
+ *
+ * 与 `scan relay` 的分工：relay 验 443 SNI 透传（进反代入口池），
+ * residential 验 SOCKS5/HTTP 落地代理（进链式代理），出口是家宽 IP 才算过。
+ */
+export const SCAN_RESIDENTIAL_HELP = `
+${NAME} scan residential —— 家宽出口候选体检（链式代理）
+
+做什么:
+  对用户自备的代理端点逐条经代理握手，读回真实出口 IP，
+  再按出口 IP 的 ASN 类型判定它是不是住宅（isp）：
+    · hosting 等机房类型在严格模式下直接淘汰；
+    · --allow-any 放宽为只看「握手能通 + 测速」，适合出口明明是
+      住宅但公开库没标准的情形（结果里仍会标注 ASN 类型）。
+
+用法:
+  ${NAME} scan residential --file <候选文件> [选项]
+
+选项:
+  --file <path>          候选文件（必填，每行一条，支持 # 注释）
+                          格式：socks5://user:pass@host:port / http://host:port /
+                          裸 host:port（先按 SOCKS5 试、失败再按 HTTP 试）
+  --timeout <ms>         单条总超时，默认 10000
+  --top <n>              最多入选几条（按速度排序），默认 10
+  --allow-any            不做 ASN 住宅判定（仅握手+测速）
+  --out <path>           写出入选行（可直接填进面板链式代理）
+  --push <mode>          直接写入面板链式代理（proxyIp）：
+                          incremental 增量 / overwrite 覆盖；
+                          需要 --panel 与 --panel-password；上限 20 条自动截断
+  --panel <domain>       控制面域名（--push 时必填）
+  --panel-password <pw>  面板登录密码（--push 时必填）
+  --json                 输出机器可读 JSON
+  --quiet                只输出结果
+  -h, --help             显示本帮助
+
+产出怎么用:
+  入选行填进面板「出站与高级 → 链式代理」（每行一条）。
+  ⚠️ 这是 SOCKS5/HTTP 端点，不是裸 IP：只有完成握手的那种协议会被写出。
+  裸家宽 IP（没跑代理服务的）在这里测不通、也填不进出站选路。
+
+示例:
+  ${NAME} scan residential --file ~/residential-proxies.txt \\
+    --push incremental --panel cpmanager.pages.dev --panel-password ***
 `

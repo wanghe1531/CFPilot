@@ -20,8 +20,8 @@
 //     控制面实测「原地重部署无限制」，但源码里仍有大量明文特征
 //     （21 个第三方优选域名、`type: vless` 订阅模板、项目 UA……）；
 //     它们一旦被静态扫描命中，新建项目首次部署就可能被拒。
-//     不改属性名是为了体积：控制面 67KB，离 80KB 预算只剩 13KB，
-//     而属性名改写占全套改写的体积开销一半以上。
+//     控制面只改写字符串字面量，不改属性名：对象键 / 绑定名保持原样，
+//     避免动到运行时使用的标识符。
 //
 // ## 改写原则：零行为变化
 //
@@ -92,7 +92,7 @@ const CJK = /[\u4e00-\u9fff]{2}/
 // 超过这个长度的字面量**不编码**。
 //
 // 控制面里有 24.9KB 的「面板 HTML（gzip+base64）」单字面量：再 base64 一次体积 +33%，
-// 直接把 80KB 预算顶爆。而这种超长 base64 blob 本身不含任何明文特征词
+// 只会拖慢上传与冷启动。而这种超长 base64 blob 本身不含任何明文特征词
 // （静态扫描看到的就是一串 base64），编码它零收益。数据面没有这么长的字面量，
 // 这条规则对它是 inert 的。
 const MAX_LITERAL_CHARS = 512
@@ -210,7 +210,15 @@ async function desensitize(src, options) {
     const parts = [JSON.stringify(node.head.text)]
     let anySensitive = isSensitive(node.head.text)
     for (const span of node.templateSpans) {
-      parts.push(code.slice(span.expression.getStart(sf), span.expression.getEnd()))
+      // ⚠️ 插值必须加括号：`+` 的优先级高于 `===` / `?:` / `,`。
+      // 曾踩坑：`      mode: ${a === 'x' ? 'x' : 'y'}` 被拆成
+      //   "      mode: " + a === 'x' ? 'x' : 'y' + ""
+      // 实际语义变成 ("      mode: "+a === 'x') ? ... : ('y'+"")，
+      // 条件恒假 → 只输出 "y"，**「mode: 」前缀整个丢失**，
+      // 生成的 Clash YAML 就少了 xhttp-opts.mode 那一行。
+      // 用括号包住表达式可保持模板字面量的原始优先级，零行为变化。
+      const expr = code.slice(span.expression.getStart(sf), span.expression.getEnd())
+      parts.push(`(${expr})`)
       if (isSensitive(span.literal.text)) anySensitive = true
       parts.push(JSON.stringify(span.literal.text))
     }

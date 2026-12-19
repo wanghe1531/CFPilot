@@ -57,6 +57,7 @@ const config: UserConfig = {
   subPorts: '443',
   enableTrojan: true,
   enableXhttp: true,
+  xhttpMode: 'packet-up',
   subDomain: '',
   subProtocol: 'both',
   subTransport: 'both',
@@ -451,6 +452,20 @@ describe('订阅输出', () => {
     for (const link of links) {
       expect(link).toContain('host=cfpilot.example.com')
     }
+  })
+
+  it('XHTTP 分享链接的 fp 也按同一枚举归一化', () => {
+    const unknown = renderBase64({
+      ...ctx,
+      config: { ...ctx.config, subVariants: 'vless-xhttp', clientFingerprint: 'randomized' },
+    })
+    expect(base64Decode(unknown)).toContain('fp=chrome')
+
+    const empty = renderBase64({
+      ...ctx,
+      config: { ...ctx.config, subVariants: 'vless-xhttp', clientFingerprint: '' },
+    })
+    expect(base64Decode(empty)).not.toContain('fp=')
   })
 
   it('Clash YAML 关键字段完整', () => {

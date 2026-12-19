@@ -340,6 +340,50 @@ func (o Options) withDefaults() Options {
 }
 
 // Run 执行三阶扫描。
+// formatColoDistribution 汇总可用节点实际落到的机房，按数量从多到少取前 top 个。
+//
+// 0 命中时只报「都不在所选机房」帮助有限：用户不知道是候选根本没到亚洲，
+// 还是到了邻近机房（例如选 SIN 全落 HKG）。带上分布可以直接判断是加大采样、
+// 换地区，还是所选国家在当前网络下不可达。
+func formatColoDistribution(results []WSResult, top int) string {
+	if len(results) == 0 {
+		return "无"
+	}
+	counts := make(map[string]int, len(results))
+	for _, r := range results {
+		colo := strings.ToUpper(strings.TrimSpace(r.Colo))
+		if colo == "" {
+			colo = "UNK"
+		}
+		counts[colo]++
+	}
+	type coloCount struct {
+		colo  string
+		count int
+	}
+	items := make([]coloCount, 0, len(counts))
+	for colo, count := range counts {
+		items = append(items, coloCount{colo: colo, count: count})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].count != items[j].count {
+			return items[i].count > items[j].count
+		}
+		return items[i].colo < items[j].colo
+	})
+	if top <= 0 || top > len(items) {
+		top = len(items)
+	}
+	parts := make([]string, 0, top+1)
+	for _, item := range items[:top] {
+		parts = append(parts, fmt.Sprintf("%s %d", item.colo, item.count))
+	}
+	if len(items) > top {
+		parts = append(parts, fmt.Sprintf("等 %d 个机房", len(items)))
+	}
+	return strings.Join(parts, "、")
+}
+
 func Run(ctx context.Context, raw Options) (*Summary, error) {
 	opt := raw.withDefaults()
 
@@ -500,6 +544,13 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 		report(Progress{Stage: "tls", Done: done, Total: len(tlsInput), Message: "阶段一之二：TLS 握手筛选"})
 	}, 200)
 
+	// 每个阶段结束都检查一次取消：阶段一 / 二都是逐候选并行探针，
+	// 取消后 forEachIPAdaptive 只带着已完成的样本返回；
+	// 不在这里停住，后面还会照样跑 TLS、101 校验与测速，白烧几十秒。
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	stats["tlsOk"] = len(tlsOK)
 	if len(tlsOK) == 0 {
 		report(Progress{Stage: "tls", Done: len(tlsInput), Total: len(tlsInput),
@@ -519,7 +570,22 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 	})
 	stage2 := sortedTLS
 	if len(stage2) > effectiveProbeLimit {
-		stage2 = stage2[:effectiveProbeLimit]
+		if len(opt.Countries) > 0 {
+			// 带地区筛选时不能只按 TLS 耗时取前 N：
+			//
+			// 机房只有阶段二 101 响应里才有，而同一机房的 IP 延迟高度接近 ——
+			// 纯按延迟截断会让「延迟最低的那批机房」（对中国用户常是 LAX / SJC）
+			// 占满整个阶段二池，目标地区的节点（如 SIN / NRT）即便采样到了，
+			// 也排在截断线之后被砍掉，最终表现为「选亚洲组 0 命中」。
+			//
+			// 改成按 /16 网段轮流取样：sortedTLS 已按延迟升序，roundRobinBy
+			// 在每个桶内保持这个顺序、跨桶轮流，于是每个网段（≈每个机房）
+			// 都能先贡献一个最快节点，目标地区有机会真正进入探测。
+			// 不带筛选时维持原来的纯延迟截断，行为完全不变。
+			stage2 = roundRobinBy(sortedTLS, effectiveProbeLimit, entryBucketKey)
+		} else {
+			stage2 = stage2[:effectiveProbeLimit]
+		}
 	}
 	stats["stage2Input"] = len(stage2)
 
@@ -837,6 +903,10 @@ func Run(ctx context.Context, raw Options) (*Summary, error) {
 				e.TunnelStage = tr.Stage
 			}
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
 	// ================= 阶段三：真实下行测速 =================

@@ -1379,6 +1379,7 @@ export async function handleWebSocket(
       port: targetInfo.port,
       userProxyConfigured: proxies.length > 0 || Boolean(config.proxyIp),
       aggressive: config.aggressiveRedial === true,
+      hostname: targetInfo.hostname,
     })
     if (!verdict.allowed) {
       DIAG_COUNTERS.guardedRedials++
@@ -1549,6 +1550,9 @@ export async function handleWebSocket(
           [],
           `反代入口 ${endpoint.ip}:${endpoint.port} 失败：${String(err)}`
         )
+        // 拨号失败（连不上 / 超时）是真坏 —— 立即冷却，避免下一条并发连接再撞一次。
+        // 与「静默只记一次普通失败」的区别见函数开头对 trigger 的说明。
+        penalizeRelayEndpoint(targetInfo.hostname, `${endpoint.ip}:${endpoint.port}`, true)
         // 继续试下一个入口
       }
     }

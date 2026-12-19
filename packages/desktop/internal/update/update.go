@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Repo 是 GitHub 仓库。
@@ -129,6 +130,27 @@ func CompareVersion(a, b [3]int) int {
 	return 0
 }
 
+// maxNotesBytes 是随状态推送的发行说明体积上限。
+//
+// 发行说明是 GitHub Release 正文，长度不受控。这里只防超长正文把
+// SSE 帧与界面撑爆；正常一篇「新增 / 修复 / 优化」远低于该值。
+const maxNotesBytes = 20000
+
+// clampNotes 按字节上限截断发行说明，并回退到 UTF-8 字符边界。
+//
+// 正文几乎都是中文，按字节硬切会把最后一个字截成半个，
+// 界面上显示成一串替换字符。
+func clampNotes(s string) string {
+	if len(s) <= maxNotesBytes {
+		return s
+	}
+	cut := maxNotesBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 // Check 检查是否有新版本。
 //
 // 只看非 draft、非 prerelease 的发行版。
@@ -148,11 +170,7 @@ func Check(ctx context.Context, current string) *CheckResult {
 	latest := releases[0]
 	res.Latest = latest.Version
 	res.DownloadURL = latest.URL
-	if len(latest.Notes) > 2000 {
-		res.Notes = latest.Notes[:2000]
-	} else {
-		res.Notes = latest.Notes
-	}
+	res.Notes = clampNotes(latest.Notes)
 	res.HasUpdate = CompareVersion(ParseVersion(latest.Tag), ParseVersion(current)) > 0
 	// 预发布标识（beta/rc 等）：让稳定用户也能收到提示，但界面必须标注「测试版」。
 	// 注意 ParseVersion 故意丢弃后缀 —— 这是为了让 0.50.0 用户能收到 1.0.0-beta.1
@@ -345,6 +363,55 @@ func pickAssetFor(assets []Asset, wantOS, wantArch string) *Asset {
 		}
 	}
 	return nil
+}
+
+// LoaderAssetName 返回 Windows 版随包发布的 WebView2Loader.dll 资产名。
+//
+// 为什么单独发这个文件：go-webview2 把 WebView2Loader.dll 内嵌进 exe，
+// 运行时用 go-winloader 从内存加载（行为与「DLL 反射加载」一致，
+// 会被安全软件标红）。该库的实现是「先 LoadLibrary 磁盘文件，失败才内存加载」，
+// 所以只要 exe 同目录有这个 DLL，就不会产生可执行私有内存页。
+//
+// 名字带 cfpilot- 前缀是为了进官方 SHA256SUMS —— 摘要清单只覆盖这些文件，
+// 校验不到的东西一律不许落盘（fail-closed）。
+func LoaderAssetName(goarch string) string {
+	return "cfpilot-webview2loader-windows-" + goarch + ".dll"
+}
+
+// DownloadLoader 随更新一起取 WebView2Loader.dll。
+//
+// 返回空串表示「这个 Release 没有该资产」（老版本或架构不支持）——
+// 调用方应静默跳过，不要因此让更新失败。
+func DownloadLoader(ctx context.Context, exeURL, targetPath string, onLog func(string, string)) (string, error) {
+	if runtime.GOOS != "windows" {
+		return "", nil
+	}
+	name := LoaderAssetName(runtime.GOARCH)
+	loaderURL, ok := replaceAssetInURL(exeURL, name)
+	if !ok {
+		return "", nil
+	}
+	// 先看清单里有没有这个资产：旧 Release 没有它，
+	// 直接调 Download 会得到「摘要清单里没有 …」的报错 —— 那是噪音，不是故障。
+	if sums, err := fetchDesktopChecksums(ctx, releaseTagFromURL(exeURL)); err == nil {
+		if _, exists := sums[strings.ToLower(name)]; !exists {
+			return "", nil
+		}
+	}
+	file, err := Download(ctx, loaderURL, targetPath, nil, onLog)
+	if err != nil {
+		return "", err
+	}
+	return file, nil
+}
+
+// replaceAssetInURL 把 Release 下载地址的最后一段换成另一个资产名。
+func replaceAssetInURL(raw, assetName string) (string, bool) {
+	idx := strings.LastIndex(raw, "/")
+	if idx < 0 || idx == len(raw)-1 {
+		return "", false
+	}
+	return raw[:idx+1] + assetName, true
 }
 
 // ------------------------------------------------------------------

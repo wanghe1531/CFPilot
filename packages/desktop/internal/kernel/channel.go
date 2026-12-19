@@ -27,10 +27,17 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/xmwengxing/cfpilot/packages/desktop/internal/proxy"
 	"github.com/xmwengxing/cfpilot/packages/desktop/internal/update"
 )
 
@@ -121,6 +128,96 @@ func isChannelNewer(channel, builtin *KernelVersionManifest) bool {
 	return channel.Seq == builtin.Seq &&
 		channel.Build != "" && builtin.Build != "" &&
 		channel.Build != builtin.Build
+}
+
+// KernelPin 是「用户点名的内核版本」—— 回滚到指定版本，或钉在某一个版本。
+//
+// 与 CLI 的 `normalizeKernelPin` 同口径取值：
+//
+//   - 内核 tag：kernel-v<UTC>（如 kernel-v202612070814），带清单与 SHA256SUMS；
+//   - 发行版版本号：0.73.1 / v0.73.1（包 Release 里的内核资产）。
+//
+// 与通道判据（isChannelNewer）的关键差别：点名版本时**不比较新旧** ——
+// 回滚就是要退回旧版，按「比内置新」筛一遍等于把它又升回去。
+type KernelPin struct {
+	// Version 是规范化后的版本号（可安全拼进缓存目录）：k202612051139 / 0.73.0
+	Version string
+	// Label 是给人看的来源标签：k<seq> 或 semver
+	Label string
+	// Info 是下载描述（复用 FetchRemoteKernel 的下载 / 校验 / 缓存链路）
+	Info *RemoteInfo
+}
+
+// kernelTagPrefix 是内核 tag 前缀。
+const kernelTagPrefix = "kernel-v"
+
+// ParseKernelPin 解析用户给出的内核版本；无法识别返回 nil（不猜）。
+//
+// ⚠️ 必须严格：版本号最终会拼进下载路径与缓存目录，
+// 宽松解析等于放开路径穿越（与 CLI 的 normalizeKernelPin 同口径）。
+//
+// pinSemverRe 只认完整三段 semver（可带预发布 / 构建元数据），拒绝任何尾随垃圾。
+var pinSemverRe = regexp.MustCompile(`^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+
+func ParseKernelPin(input string) *KernelPin {
+	text := strings.TrimSpace(input)
+	if text == "" {
+		return nil
+	}
+	// 内核 tag：kernel-v<UTC>；允许省略 kernel- / v 前缀直接写 12 位 UTC
+	rest := strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(text, "kernel-"), "v"), "")
+	seqText := ""
+	if isDigits(rest) && len(rest) == 12 {
+		seqText = rest
+	}
+	if seqText != "" {
+		seq, err := strconv.ParseInt(seqText, 10, 64)
+		if err != nil || seq <= 0 {
+			return nil
+		}
+		tag := kernelTagPrefix + seqText
+		return &KernelPin{
+			Version: "k" + seqText,
+			Label:   "k" + seqText,
+			Info: &RemoteInfo{
+				Version:      "k" + seqText,
+				Tag:          tag,
+				ControlURL:   officialAssetURL(tag, ControlAssetName),
+				DataURL:      officialAssetURL(tag, DataAssetName),
+				ChecksumsURL: officialAssetURL(tag, ChecksumsAssetName),
+			},
+		}
+	}
+	// 发行版版本号：0.73.1 / v0.73.1（必须整段是三段 semver）
+	version := strings.TrimPrefix(text, "v")
+	if !pinSemverRe.MatchString(version) {
+		return nil
+	}
+	tag := "v" + version
+	return &KernelPin{
+		Version: version,
+		Label:   version,
+		Info: &RemoteInfo{
+			Version:      version,
+			Tag:          tag,
+			ControlURL:   officialAssetURL(tag, ControlAssetName),
+			DataURL:      officialAssetURL(tag, DataAssetName),
+			ChecksumsURL: officialAssetURL(tag, ChecksumsAssetName),
+		},
+	}
+}
+
+// isDigits 判断整段是否都是十进制数字。
+func isDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // channelRemoteInfo 把通道清单包装成 RemoteInfo，

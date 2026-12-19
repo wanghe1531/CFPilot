@@ -49,16 +49,16 @@ jobs:
       #      浅克隆下 tag 退化成轻量引用，%(contents) 返回的是**提交说明**，
       #      于是 Release 正文变成了最近一次 commit 的正文（2026-10-30 实际发生）；
       #   2. 自动变更列表用 `git log PREV..HEAD`，浅克隆只有 1 个提交。
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
           cache: npm
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.27'
           cache-dependency-path: packages/desktop/go.sum
@@ -124,6 +124,17 @@ jobs:
       - name: 交叉编译三平台产物
         run: node scripts/build-desktop.mjs
 
+      - name: 构建 OpenWrt 安装包（4 架构 × ipk / apk）
+        # 与桌面二进制共用同一个 tag 与同一个 Release：8 个包只是 8 个 asset，
+        # 不增版本号通道。纯静态 Go 编译（CGO_ENABLED=0），无需 OpenWrt SDK；
+        # ipk 给 24.10 及更早（opkg），apk 给 25.12+（apk）。
+        # 必须在 build-desktop 之后：go:embed 的内核 / 界面资产由它生成。
+        run: |
+          set -euo pipefail
+          node scripts/build-openwrt.mjs
+          node scripts/verify-openwrt.mjs
+          ls -lh packages/desktop/dist/openwrt/
+
       - name: 校验 windows 产物已内嵌图标（硬校验，防静默回归）
         # 只做一件事：**证明要发布的 exe 里真的有图标资源**。
         #
@@ -184,6 +195,38 @@ jobs:
             console.log(`✅ ${file} 含 RT_GROUP_ICON（exe 有图标）`);
           ' "$EXE"
 
+      - name: 校验 Windows 便携包与 WebView2Loader.dll
+        # 面板窗口用的第三方库把 WebView2Loader.dll 内嵌进 exe 并从内存加载，
+        # 安全软件会把它判成「DLL 反射加载」。只要 exe 同目录有这个官方 DLL，
+        # 库就会先 LoadLibrary 磁盘文件 —— 所以发布物里必须有它。
+        #
+        # 这里校验三件事：
+        #   1) 官方 DLL 资产存在，且与编译所用模块里的文件**逐字节一致**；
+        #   2) 便携包 zip 里同时有 exe 与 WebView2Loader.dll；
+        #   3) 摘要清单覆盖了 DLL 资产（应用内更新靠它校验）。
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.version }}"
+          DIST="packages/desktop/dist"
+          DLL="$DIST/cfpilot-webview2loader-windows-amd64.dll"
+          ZIP="$DIST/cfpilot-${V}-windows-amd64+loader.zip"
+
+          if [ ! -f "$DLL" ]; then echo "::error::缺少 $DLL"; exit 1; fi
+          if [ ! -f "$ZIP" ]; then echo "::error::缺少便携包 $ZIP"; exit 1; fi
+
+          MOD=$(cd packages/desktop && go list -m -f '{{.Dir}}' github.com/jchv/go-webview2)
+          A=$(sha256sum "$DLL" | cut -d' ' -f1)
+          B=$(sha256sum "$MOD/webviewloader/sdk/x64/WebView2Loader.dll" | cut -d' ' -f1)
+          if [ "$A" != "$B" ]; then
+            echo "::error::DLL 与编译所用模块不一致：$A != $B"
+            exit 1
+          fi
+
+          LIST=$(unzip -Z1 "$ZIP")
+          echo "$LIST"
+          grep -qx "cfpilot-${V}-windows-amd64.exe" <<<"$LIST" || { echo "::error::便携包里没有 exe"; exit 1; }
+          grep -qx "WebView2Loader.dll" <<<"$LIST" || { echo "::error::便携包里没有 WebView2Loader.dll"; exit 1; }
+
       - name: 准备内核资产（供远程获取）
         # ⚠️ 部署用的内核代码必须能**独立于应用版本**更新：
         # 用户没升级 CLI / 桌面版时，仍应能部署到最新的内核。
@@ -240,11 +283,20 @@ jobs:
             [ "$f" = "cfpilot-desktop-SHA256SUMS" ] && continue
             sha256sum "$f" >> cfpilot-desktop-SHA256SUMS
           done
+          # OpenWrt 包在子目录：8 个（4 架构 × ipk/apk）也纳入摘要清单，
+          # 否则桌面更新器校验 OpenWrt 包时会因「清单里没有」而拒绝。
+          # ⚠️ 清单必须写**文件名**（不带 openwrt/ 前缀）：更新器按 Release 资产名
+          # （URL 最后一段）查表，带子目录前缀会永远匹配不上。
+          for f in openwrt/cfpilot-*; do
+            [ -f "$f" ] || continue
+            HASH=$(sha256sum "$f" | cut -d' ' -f1)
+            echo "$HASH  $(basename "$f")" >> cfpilot-desktop-SHA256SUMS
+          done
           sort -k2 cfpilot-desktop-SHA256SUMS -o cfpilot-desktop-SHA256SUMS
           cat cfpilot-desktop-SHA256SUMS
 
       - name: 上传构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: CFPilot-desktop-${{ steps.ver.outputs.version }}
           path: packages/desktop/dist/*
@@ -288,11 +340,11 @@ jobs:
           fi
           echo "镜像：${IMG}"
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@v4
         with:
           platforms: arm64
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: 诊断 ghcr 权限
         # ⚠️ 推送失败最常见的原因是**包没关联到本仓库**：
@@ -325,7 +377,7 @@ jobs:
       # 所以先试仓库令牌；失败了再换个人令牌兜底。
       # 理想的终态是「包由仓库令牌创建」—— 那样个人令牌这个 secret 就不需要了。
       - name: 登录 ghcr（个人令牌）
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         # ⚠️ 登录失败不阻断 —— 下面的重试会用仓库令牌再试一次。
         continue-on-error: true
         with:
@@ -335,7 +387,7 @@ jobs:
 
       - name: 构建并推送镜像（amd64 + arm64）
         id: push-image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         # ⚠️ 推送失败**不阻断**发布。
         #
         # 推送失败最常见的原因是**账号层面的**：ghcr.io 上的包没有关联到本仓库
@@ -365,7 +417,7 @@ jobs:
       #    `outcome` 才是 continue-on-error **之前**的原始结果。
       - name: 换仓库令牌重试推送
         if: steps.push-image.outcome == 'failure' && startsWith(github.ref, 'refs/tags/desktop-v')
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -373,7 +425,7 @@ jobs:
 
       - name: 重试构建并推送镜像
         if: steps.push-image.outcome == 'failure' && startsWith(github.ref, 'refs/tags/desktop-v')
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         continue-on-error: true
         with:
           context: ./docker
@@ -521,7 +573,7 @@ jobs:
 
       - name: 发布到 Release
         if: startsWith(github.ref, 'refs/tags/desktop-v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           # ⚠️ 关键：**所有版本共用同一个 Release**（`v<版本号>`）。
           #
@@ -537,6 +589,7 @@ jobs:
           name: CFPilot v${{ steps.ver.outputs.version }}
           files: |
             packages/desktop/dist/*
+            packages/desktop/dist/openwrt/*
             packages/desktop/kernel-assets/*
             CFPilot-control.zip
             CFPilot-dataplane.zip
@@ -665,16 +718,16 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
           cache: npm
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.27'
           cache-dependency-path: packages/desktop/go.sum
@@ -683,7 +736,7 @@ jobs:
       # major 69），生成 Gradle 8.9 wrapper 用的系统 Gradle 9.x 不支持 ——
       # 「编译 APK」直接挂在 semantic analysis。Gradle 8.9 / AGP 8.7 的
       # 兼容 JDK 是 17，显式固定住，不跟随 runner 漂移。
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -877,8 +930,30 @@ jobs:
           mv "$SRC" "cfpilot-${{ steps.ver.outputs.version }}-android.apk"
           ls -la
 
+      - name: 用固定密钥签名 APK
+        # 签名在打包之后单独做：
+        #   - Gradle 的 debug 签名只用于本地调试，不能作为发布身份；
+        #   - 同一把密钥同时给普通版与 +mesh 版，用户覆盖升级才不会掉数据。
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          CFPILOT_ANDROID_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          CFPILOT_ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          CFPILOT_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          CFPILOT_ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "::error::缺少 ANDROID_KEYSTORE_BASE64 —— 发布 APK 必须使用固定签名密钥"
+            exit 1
+          fi
+          KS="$RUNNER_TEMP/cfpilot-android.keystore"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > "$KS"
+          chmod 600 "$KS"
+          trap 'rm -f "$KS"' EXIT
+          CFPILOT_ANDROID_KEYSTORE="$KS" node scripts/sign-android-apk.mjs packages/android/app/build/outputs/apk/release/*.apk
+
       - name: 上传 APK（构建产物）
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: CFPilot-android-${{ steps.ver.outputs.version }}
           path: packages/android/app/build/outputs/apk/release/*.apk
@@ -888,7 +963,7 @@ jobs:
         # 不给 body —— Release 已经由 build job 创建并写好正文，
         # 这里只追加资产。正文为空时 softprops 不会覆盖已有正文 ✓
         if: startsWith(github.ref, 'refs/tags/desktop-v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.ver.outputs.version }}
           files: packages/android/app/build/outputs/apk/release/*.apk

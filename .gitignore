@@ -45,7 +45,7 @@ packages/worker-core/src/route-profile.generated.ts
 /packages/desktop/internal/server/assets/renderer.js
 /packages/desktop/cfpilot-*
 
-# 开发过程文档（不入库，内容已整合进 README / 本地 HANDOVER.md）
+# 开发过程文档一律只留本地（含设备清单 / 发布手册），任何 md 都不入库
 /docs/*.md
 !/docs/DEVICES.md
 /docs/*.ini

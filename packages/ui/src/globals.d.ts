@@ -83,6 +83,13 @@ interface CFPilotDeployStatus {
   ok?: boolean
   /** 部署失败原因（ok=false 时） */
   error?: string
+  /**
+   * 本次后台任务的用途。
+   *
+   * `panel-password` 表示这是一次「修改已部署面板密码」触发的更新部署，
+   * 界面据此把通用的「部署成功 / 失败」换成密码修改的文案。
+   */
+  purpose?: 'panel-password'
   hasDeploy?: boolean
   /** 结论：none 未部署 / outdated 可更新 / latest 已是最新 / blocked 前置条件不满足 */
   state?: 'none' | 'outdated' | 'latest' | 'blocked'
@@ -307,6 +314,14 @@ interface Window {
          * ⚠️ 与账户里的 panelPassword（改已部署面板密码用）严格分开。
          */
         panelPassword?: string
+        /**
+         * 指定本次部署的内核版本（回滚 / 钉版本）。
+         *
+         * 留空 = 自动选版（内核通道 → 包 Release → 内置）。
+         * 传了就**不再**自动选版 —— 回滚要的是旧版，自动选版会把它升回去。
+         * 取值：202612051139 / kernel-v202612051139 / 0.73.0。
+         */
+        kernelVersion?: string
       },
       kvNamespaceId?: string    ): Promise<{
       /**
@@ -342,6 +357,17 @@ interface Window {
       wsPath?: string
     }>
   /**
+   * 修改**已部署**实例的面板登录密码。
+   *
+   * 密码存在控制面 Pages 的加密环境变量里，KV 里的哈希由它派生，所以后端
+   * 会执行一次更新部署（通常 1–3 分钟，占用一次部署次数）。接口只表示
+   * 「已受理」，最终成败走 `onDeployStatus`，事件带 `purpose: 'panel-password'`。
+   */
+  changePanelPassword(
+    panelPassword: string,
+    kvNamespaceId?: string
+  ): Promise<{ started: boolean; note?: string }>
+  /**
    * 检查线上部署状态。
    *
    * 返回的 `state` 直接决定部署按钮的语义：
@@ -360,6 +386,18 @@ interface Window {
     dataProject?: string
     controlSubdomain?: string
     dataSubdomain?: string
+    dataPlaneMode?: 'pages' | 'workers'
+    dataHost?: string
+    nodeHost?: string
+    nodeHostSource?: string
+    nodeHostWarning?: string
+    nodeHostState?: 'active' | 'initializing' | 'unbound' | 'unknown'
+    controlHost?: string
+    controlHostSource?: string
+    controlHostWarning?: string
+    controlCustomDomain?: string
+    panelCustomUrl?: string
+    phase?: 'ready' | 'domain-pending'
   }>
 
   /**
@@ -428,10 +466,19 @@ interface Window {
       /**
        * 自定义候选（原始文本，留空则按网段采样）。
        *
-       * 用户导入 csv / txt / 粘贴列表时走这里 —— 后端会跳过网段采样，
-       * 直接用清洗出来的 IP。
+       * 用户导入 csv / txt / 粘贴列表时走这里。给了这一项且
+       * `sampleSources` 不为 true 时，后端只用这些地址，不追加网段采样。
        */
       candidates?: string
+      /**
+       * 一并参与本次优选的数据源清单 ID。
+       *
+       * 与 `candidates` 可以同时存在：清单地址与手填地址合并去重后一起测，
+       * 结果按来源分组，界面据此对比「哪种来源更快」。
+       */
+      mergedSources?: string[]
+      /** 为 true 表示给了 `candidates` 也追加网段采样（网段采样 + 清单 + 手填三者合并）。 */
+      sampleSources?: boolean
     }): Promise<{
       /** 同上：Go 版异步执行时只返回 `started`，结果走 SSE 的 scan-result */
       ok?: boolean
@@ -439,12 +486,16 @@ interface Window {
       count?: number
       copyable?: string
       error?: string
+      /** 用户点了停止：本轮不保存结果，界面按「已停止」收尾 */
+      canceled?: boolean
     }>
     /** 自动识别数据面域名（优先自定义域名，回落 pages.dev） */
     detectScanHost(): Promise<{
       ok: boolean
       host?: string
       source?: 'custom' | 'pages'
+      /** 识别到的不是最优域名时的说明（项目没绑自定义域名 / 读不到项目绑定） */
+      warning?: string
       error?: string
     }>
     /** 自动识别数据面 WS/XHTTP 路径（读 KV 的 CONFIG） */
@@ -546,6 +597,25 @@ interface Window {
       dropped?: number
       errors?: string[]
     }>
+
+    /**
+     * 只取回选中的清单并计数，不返回原文。
+     * 勾选清单后立刻调用：开始优选之前就能看到候选规模。
+     */
+    previewSources(ids: string[]): Promise<{
+      ok: boolean
+      sources?: Array<{ id: string; name: string; count: number; error?: string }>
+      selected?: number
+      /** 各清单地址数之和（同一地址可能被多份清单列出） */
+      total?: number
+      /** 跨清单去重后的地址数 */
+      unique?: number
+      truncated?: boolean
+      error?: string
+    }>
+
+    /** 停止正在进行的优选：中断探针，结果不保存、不当作成功返回 */
+    cancelScan(): Promise<{ ok: boolean; note?: string; error?: string }>
 
     /**
      * 读取本机保存的优选历史（最新在前）。
@@ -889,6 +959,25 @@ interface Window {
       panelPassword?: string
     }): Promise<{ saved: boolean }>
     wipeCredentials(): Promise<{ wiped: boolean }>
+    /**
+     * 面板请求代理（回填 / 面板登录访问控制面域名时用）。
+     *
+     * `proxy` 是用户填的值（空 = 不指定）；`effective` 是当前实际会用的来源，
+     * 界面据此显示「留空时到底走的哪一路」。
+     */
+    getPanelProxy(): Promise<{
+      ok: boolean
+      proxy?: string
+      effective?: string
+      error?: string
+    }>
+    /** 保存面板请求代理；传空串表示清除（回到自动）。 */
+    savePanelProxy(proxy: string): Promise<{
+      ok: boolean
+      proxy?: string
+      effective?: string
+      error?: string
+    }>
     credentialsState(): Promise<{ hasToken: boolean; accountId: string; kvNamespaceId: string }>
     openExternal(url: string): Promise<void>
     /**
@@ -963,6 +1052,32 @@ interface Window {
     }>
     /** 写入面板 ProxyIP 池（incremental / overwrite） */
     pushRelayResults(
+      ips: string[],
+      mode: 'incremental' | 'overwrite'
+    ): Promise<{ ok: boolean; written?: number; total?: number; error?: string }>
+    /** 家宽候选体检（同步）：lines 为代理端点行，allowAny 跳过 ASN 住宅判定 */
+    residentialProbe(
+      lines: string[],
+      allowAny?: boolean
+    ): Promise<{
+      ok: boolean
+      entries?: Array<{
+        entry: string
+        kind?: string
+        ok: boolean
+        exitIp?: string
+        asnType?: string
+        asnOrg?: string
+        country?: string
+        latencyMs?: number
+        speedMBps?: number
+        error?: string
+      }>
+      skipped?: number
+      error?: string
+    }>
+    /** 写入面板链式代理（proxyIp，上限 20 条）：incremental / overwrite */
+    pushResidentialResults(
       ips: string[],
       mode: 'incremental' | 'overwrite'
     ): Promise<{ ok: boolean; written?: number; total?: number; error?: string }>
@@ -1151,6 +1266,20 @@ interface ScheduledTaskStatus {
   at: number
 }
 
+/** 优选结果的一种候选来源及其统计（界面按来源分组对比） */
+interface ScanSourceSummary {
+  /** 来源标签：网段采样 / 自定义列表 / 具体清单名 */
+  label: string
+  /** 进入候选的地址个数 */
+  count: number
+  /** 最终进入结果表的个数 */
+  passed: number
+  /** 这些结果的稳态下行均值（跳过测速时为 0） */
+  avgSpeedMBps: number
+  /** 这些结果里最快的一条 */
+  maxSpeedMBps: number
+}
+
 interface CFPilotScanResult {  entries: Array<{
     ip: string
     port: number
@@ -1160,9 +1289,15 @@ interface CFPilotScanResult {  entries: Array<{
     latency: number
     tlsMs: number
     speed: number
+    /** 该候选来自哪种来源（网段采样 / 自定义列表 / 清单名）；旧记录没有该字段 */
+    source?: string
   }>
   copyable: string
   stats: Record<string, number>
+  /** 按来源分组的候选数与实测均速 */
+  sourceSummaries?: ScanSourceSummary[]
+  /** 用户点了停止：本轮没有可用结果，界面按「已停止」收尾 */
+  canceled?: boolean
   skippedSpeed?: boolean
   /** 解析后的地址族（auto 已解析成 v4 或 both） */
   family?: string

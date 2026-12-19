@@ -27,6 +27,8 @@ import {
   loadBuiltinBundle,
   resolveKernelTarget,
 } from './kernel-remote'
+import { normalizeDataHost, pickActivePagesDomain, resolveDataHostZone } from './domain'
+import { findNodeHostClash } from './workers-deploy'
 import { randomWorkerName } from './utils'
 import { DEPLOY_HELP } from './help'
 import { renderTokenCheck, checkTokenPermissions } from './token-check'
@@ -52,6 +54,21 @@ export async function listKvInstances(client: CloudflareClient, accountId: strin
   for (const ns of namespaces) {
     const instance = instances.find((i) => i.id === ns.id)
     if (instance) {
+      // 控制面域名以平台 `/domains` 实时绑定为准；清单里的 pages.dev 只作兜底。
+      // 与桌面版 resolveControlHost 同口径：只把 active 的自定义域名显示为已生效。
+      let controlHost = instance.manifest.controlSubdomain
+      let controlPending = ''
+      try {
+        const records = await client.listPagesDomainRecords(accountId, instance.manifest.controlProject)
+        const picked = pickActivePagesDomain(records)
+        if (picked.status === 'active' && picked.host) {
+          controlHost = picked.host
+        } else if (picked.host) {
+          controlPending = `（自定义域名 ${picked.host} ${picked.status || '待生效'}）`
+        }
+      } catch {
+        /* 读不到就显示清单里的生产域名，不影响其它信息 */
+      }
       // 线上内核版本：清单里的 kernelVersion（semver）。
       // 旧清单没有这个字段 → 空串 → 显示「未知」，绝不显示 "unknown"。
       const online = instance.manifest.kernelVersion?.trim() || '未知'
@@ -96,6 +113,25 @@ export async function listKvInstances(client: CloudflareClient, accountId: strin
 }
 
 
+/**
+ * 列出可回滚的内核版本（新的在前）。
+ *
+ * 只读：不部署、不写 KV、不碰账号资源。查询失败只少几条结果。
+ */
+export async function listKernelVersions(): Promise<void> {
+  const pins = await listKernelPins({ limit: 12, timeoutMs: 12000 })
+  if (pins.length === 0) {
+    process.stdout.write('查不到可回滚的内核版本（网络不通、或尚未发布过内核）。\n')
+    return
+  }
+  process.stdout.write('可指定 / 回滚的内核版本（新的在前）：\n')
+  for (const pin of pins) {
+    process.stdout.write(`  ${pin.label}\n`)
+  }
+  process.stdout.write(
+    '\n指定某个版本部署（可回退到旧版）：cfpilot deploy --kv <id> --kernel-version <版本>\n'
+  )
+}
 /**
  * 解析本次部署要用的账号。
  *
@@ -241,6 +277,12 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
   // --list-kv：只列出账号下的实例，不部署（与 KV 无关）
   const listKv = flagBool(args, 'list-kv')
 
+  // --list-kernels：只列出可指定的内核版本（不部署、与 KV 无关）
+  if (flagBool(args, 'list-kernels')) {
+    await listKernelVersions()
+    return
+  }
+
   const resolution = await resolveDeployAccount(client, {
     accountFlag: flagString(args, 'account') || '',
     kvId,
@@ -268,6 +310,20 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
     return
   }
 
+  /* ---------------- 数据面形态 / 节点域名（必须在建 KV 之前） ---------------- */
+
+  const dataPlaneRaw = (flagString(args, 'data-plane') || '').toLowerCase()
+  if (dataPlaneRaw && dataPlaneRaw !== 'pages' && dataPlaneRaw !== 'workers') {
+    process.stderr.write(`✗ --data-plane 只接受 pages / workers，收到：${dataPlaneRaw}\n`)
+    process.exitCode = 1
+    return
+  }
+  const dataPlaneMode = dataPlaneRaw ? (dataPlaneRaw as 'pages' | 'workers') : undefined
+  // 两种形态都支持自定义域名：Pages 可选，Workers 必填（首次）。
+  let dataHost = flagString(args, 'data-host') || ''
+  const controlName = flagString(args, 'control') || randomWorkerName()
+  const dataName = flagString(args, 'data') || randomWorkerName()
+
   /* ---------------- KV 解析：定位本次要部署的实例 ---------------- */
 
   // 全新部署 = 再开一套实例 → KV 必须**新建**，忽略 --kv
@@ -283,6 +339,44 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
 
   const forceNewKv = flagBool(args, 'new-kv') || mode === 'fresh'
   const existing = await listCfPilotNamespaces(client, resolvedAccount)
+
+  // Workers 模式没有可复用的绑定、又没填域名 → 立即阻断。
+  // 这一步必须在建 KV 之前：否则会留下一个没有清单、没有可用域名的空实例。
+  if (dataPlaneMode === 'workers' && !dataHost) {
+    const target = existing.find((item) => item.id === kvId)
+    const reusable =
+      mode !== 'fresh' &&
+      !forceNewKv &&
+      target?.manifest.dataPlaneMode === 'workers' &&
+      !!target.manifest.dataCustomDomain
+    if (!reusable) {
+      process.stderr.write(
+        '✗ Workers 模式必须填写数据面自定义域名：--data-host <域名>\n' +
+          '  → workers.dev 生产域名会被 Cloudflare 阻断，不能作为节点域名。\n' +
+          '  → 域名必须属于当前账号下的 Zone（例如 w.example.com）；工具会真实绑定并轮询确认。\n'
+      )
+      process.exitCode = 1
+      return
+    }
+    dataHost = target!.manifest.dataCustomDomain!.trim()
+  }
+
+  // 域名语法 + Zone 归属 + 串号检查全部提前到「写任何资源」之前。
+  if (dataHost) {
+    try {
+      dataHost = normalizeDataHost(dataHost)
+      await resolveDataHostZone(client, dataHost, (m) => process.stdout.write(`${m}\n`))
+      const clash = await findNodeHostClash(client, resolvedAccount, controlName, dataName, dataHost)
+      if (clash) throw new Error(clash)
+    } catch (err) {
+      process.stderr.write(
+        `✗ 节点域名预检失败：${err instanceof Error ? err.message : String(err)}\n` +
+          '  → 未创建任何资源。请修正 --data-host（或 Token 的 Zone 读取权限）后重试。\n'
+      )
+      process.exitCode = 1
+      return
+    }
+  }
 
   if (!kvId && !forceNewKv) {
     if (existing.length === 0) {
@@ -329,31 +423,26 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
     }
   }
 
-  // 数据面部署形态：不传 = 沿用清单（旧清单按 pages 处理）
-  const dataPlaneRaw = (flagString(args, 'data-plane') || '').toLowerCase()
-  if (dataPlaneRaw && dataPlaneRaw !== 'pages' && dataPlaneRaw !== 'workers') {
-    process.stderr.write(`✗ --data-plane 只接受 pages / workers，收到：${dataPlaneRaw}\n`)
-    process.exitCode = 1
-    return
-  }
-  const dataPlaneMode = dataPlaneRaw ? (dataPlaneRaw as 'pages' | 'workers') : undefined
-  // 节点域名：只写进控制面 DATA_HOST + 提示用户去「域」标签页添加，工具不绑定
-  const dataHost = flagString(args, 'data-host') || ''
-  if (dataHost && dataPlaneMode === 'pages') {
-    process.stderr.write('· --data-host 只对 --data-plane workers 生效，已忽略\n')
-  }
   // 默认沿用旧凭据：客户端订阅地址不变。显式传参则覆盖。
   const keepCredentials = !flagBool(args, 'new-credentials')
   const skipSameVersion = !flagBool(args, 'force')
 
   const panelPath = flagString(args, 'panel-path') || ''
   const panelPassword = flagString(args, 'panel-password') || ''
-  const controlName = flagString(args, 'control') || randomWorkerName()
-  const dataName = flagString(args, 'data') || randomWorkerName()
   // WS 路径默认随机：不用 /vless 这类字面量（强特征文本，且所有默认部署完全一致）
   const wsPath = flagString(args, 'ws-path') || ''
   const uuid = flagString(args, 'uuid') || ''
   const trojanPassword = flagString(args, 'trojan-password') || ''
+
+  // 指定内核版本（回滚 / 钉版本）：取值形如 202612051139 / kernel-v202612051139 / 0.73.0
+  const kernelPin = flagString(args, 'kernel-version') || ''
+  if (kernelPin && !normalizeKernelPin(kernelPin)) {
+    process.stderr.write(`✗ --kernel-version 无法识别：${kernelPin}\n`)
+    process.stderr.write('  可写内核序号（202612051139）、内核 tag（kernel-v202612051139）或发行版版本号（0.73.0）\n')
+    process.stderr.write('  查看可用版本：cfpilot deploy --list-kernels\n')
+    process.exitCode = 1
+    return
+  }
 
   // 本地产物版本：构建时由 build.mjs 注入，这里从产物里读出来
   const localBuild = await readLocalBuild()
@@ -377,7 +466,7 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
     enableXhttp: true,
     // 数据面形态：不传 = 沿用清单；显式传且与清单不一致 = 切换形态
     dataPlaneMode,
-    dataHost: dataPlaneMode === 'workers' ? dataHost : undefined,
+    dataHost: dataHost || undefined,
     mode,
     keepCredentials,
     skipSameVersion,
@@ -387,6 +476,8 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
       ? true
       : flagBool(args, 'resolve-preferred'),
     localBuild,
+    // 指定内核版本（回滚 / 钉版本）；不传 = 按「通道 > Release > 内置」自动选版
+    kernelPin: kernelPin || undefined,
     log: (m) => process.stdout.write(`${m}\n`),
   })
 
@@ -394,7 +485,11 @@ export async function runDeployCommand(args: ParsedArgs): Promise<void> {
   if (result.control.subdomain) {
     process.stdout.write(`控制面：https://${result.control.subdomain}${result.panelPath ?? ''}\n`)
   }
-  if (result.data.subdomain) process.stdout.write(`数据面：https://${result.data.subdomain}\n`)
+  if (result.dataHost) process.stdout.write(`节点域名：https://${result.dataHost}\n`)
+  else if (result.data.subdomain) process.stdout.write(`数据面：https://${result.data.subdomain}\n`)
+  if (result.phase === 'domain-pending') {
+    process.stdout.write('⏸ 数据面已发布，域名尚未确认；修复后用同一 KV 重跑会从确认阶段继续\n')
+  }
   if (result.uuid) process.stdout.write(`UUID：${result.uuid}\n`)
   if (result.wsPath) process.stdout.write(`WS 路径：${result.wsPath}\n`)
   if (result.panelPassword) process.stdout.write(`面板密码：${result.panelPassword}\n`)

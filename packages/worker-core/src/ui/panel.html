@@ -17,14 +17,17 @@
     --bg-input: #0b111e;
     --bg-hover: rgba(255, 255, 255, 0.04);
     --border: rgba(255, 255, 255, 0.08);
-    --border-focus: #3b82f6;
+    --border-focus: #12B7C7;
     --text-main: #f3f4f6;
     --text-secondary: #9ca3af;
     --text-muted: #6b7280;
-    --primary: #3b82f6;
-    --primary-hover: #2563eb;
-    --primary-glow: rgba(59, 130, 246, 0.18);
-    --accent: #6366f1;
+    --primary: #12B7C7;
+    --primary-hover: #35CBD9;
+    --primary-fill: #12B7C7;
+    --primary-fill-hover: #35CBD9;
+    --primary-on-fill: #142D43;
+    --primary-glow: rgba(18, 183, 199, 0.18);
+    --accent: #0C8C99;
     --ok: #10b981;
     --ok-bg: rgba(16, 185, 129, 0.12);
     --warn: #f59e0b;
@@ -42,8 +45,8 @@
   body {
     background-color: var(--bg-base);
     background-image:
-      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(59, 130, 246, 0.18), transparent),
-      radial-gradient(ellipse 50% 40% at 85% 10%, rgba(99, 102, 241, 0.1), transparent);
+      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(18, 183, 199, 0.18), transparent),
+      radial-gradient(ellipse 50% 40% at 85% 10%, rgba(12, 140, 153, 0.1), transparent);
     background-attachment: fixed;
     color: var(--text-main);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -54,7 +57,7 @@
   }
 
   a { color: var(--primary); text-decoration: none; transition: color .15s; }
-  a:hover { color: #60a5fa; text-decoration: underline; }
+  a:hover { color: #35CBD9; text-decoration: underline; }
 
   .wrap { max-width: 1140px; margin: 0 auto; padding: 24px 20px 72px; }
 
@@ -65,13 +68,10 @@
     border-bottom: 1px solid var(--border);
     flex-wrap: wrap;
   }
-  .logo {
-    width: 42px; height: 42px; border-radius: 11px;
-    display: grid; place-items: center;
-    background: linear-gradient(135deg, var(--primary), var(--accent));
-    box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35);
-    font-weight: 700; font-size: 16px; letter-spacing: .5px; color: #fff;
-  }
+  /* 标识：圆角底板 + 开口 C 形网关 + 出站路由（与 scripts/brand.mjs 同源）。
+     面板必须单文件零框架，所以内联 SVG，不引用外部图片。 */
+  .logo { width: 42px; height: 42px; flex: 0 0 auto; }
+  .logo svg { width: 100%; height: 100%; display: block; }
   /* logo 下方的版本号：一眼看清跑的是哪个版本 */
   .logo-box { display: flex; flex-direction: column; align-items: center; gap: 4px; }
   .logo-ver {
@@ -101,9 +101,9 @@
   }
   nav.tabs button:hover { color: var(--text-main); background: var(--bg-hover); transform: none; }
   nav.tabs button.active {
-    background: linear-gradient(135deg, var(--primary), var(--accent));
-    color: #fff; font-weight: 600;
-    box-shadow: 0 2px 10px rgba(59, 130, 246, 0.3);
+    background: var(--primary-fill);
+    color: var(--primary-on-fill); font-weight: 600;
+    box-shadow: 0 2px 10px rgba(18, 183, 199, 0.28);
   }
 
   /* === Buttons === */
@@ -119,11 +119,11 @@
   button:hover:not(:disabled) { background: #334155; }
   button:active:not(:disabled) { transform: translateY(1px); }
   button.primary {
-    background: linear-gradient(135deg, var(--primary), var(--accent));
-    color: #fff; border-color: rgba(255,255,255,0.1);
-    box-shadow: 0 2px 10px rgba(59, 130, 246, 0.25);
+    background: var(--primary-fill);
+    color: var(--primary-on-fill); border-color: rgba(255,255,255,0.1);
+    box-shadow: 0 2px 10px rgba(18, 183, 199, 0.24);
   }
-  button.primary:hover:not(:disabled) { filter: brightness(1.08); }
+  button.primary:hover:not(:disabled) { background: var(--primary-fill-hover); }
   button.ghost { background: rgba(255,255,255,0.03); border-color: var(--border); color: var(--text-main); }
   /* 内核通道有更新时的横幅按钮（橙色提示态） */
   button.warn-btn { color: var(--warn); border-color: var(--warn); font-weight: 600; }
@@ -188,7 +188,7 @@
     padding: 16px; margin-bottom: 12px; background: rgba(255,255,255,.015);
     transition: border-color .2s, background .2s;
   }
-  .source.on { border-color: rgba(59, 130, 246, 0.5); background: rgba(59, 130, 246, 0.05); }
+  .source.on { border-color: rgba(18, 183, 199, 0.5); background: rgba(18, 183, 199, 0.05); }
   .source-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
   .source .chk { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--text-main); font-size: 14.5px; font-weight: 600; cursor: pointer; }
   .source .chk input { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; }
@@ -239,7 +239,7 @@
   pre.cmd {
     background: #060911; border: 1px solid var(--border); border-radius: var(--radius-sm);
     padding: 13px 14px; overflow-x: auto; white-space: pre-wrap; word-break: break-all;
-    color: #93c5fd; margin: 0; font-size: 12.5px;
+    color: #7FDCE6; margin: 0; font-size: 12.5px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   /* === Tables === */
@@ -252,7 +252,7 @@
   /* === Badges & Pills === */
   .tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; border: 1px solid var(--border); }
   .tag.official { color: var(--ok); background: var(--ok-bg); border-color: rgba(16,185,129,.3); }
-  .tag.domain { color: #60a5fa; background: rgba(59,130,246,.12); border-color: rgba(59,130,246,.3); }
+  .tag.domain { color: #35CBD9; background: rgba(18,183,199,.12); border-color: rgba(18,183,199,.3); }
   .tag.manual, .tag.local, .tag.add { color: var(--warn); background: var(--warn-bg); border-color: rgba(245,158,11,.3); }
   .tag.api, .tag.addapi, .tag.csv, .tag.addcsv { color: #a78bfa; background: rgba(139,92,246,.12); border-color: rgba(139,92,246,.3); }
   .summary-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
@@ -272,13 +272,13 @@
   .muted { color: var(--text-secondary); font-size: 12.5px; }
   .muted.err, .err { color: #fca5a5; font-size: 12.5px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-  code.inline, code { background: var(--bg-input); padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #93c5fd; }
+  code.inline, code { background: var(--bg-input); padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #7FDCE6; }
   .hidden { display: none !important; }
 
   /* === Login View === */
   .login-wrap { max-width: 400px; margin: 14vh auto; padding: 0 16px; }
   .login-head { text-align: center; margin-bottom: 20px; }
-  .login-head .logo { margin: 0 auto 12px; width: 48px; height: 48px; font-size: 18px; }
+  .login-head .logo { margin: 0 auto 12px; width: 48px; height: 48px; }
 
   /* === Toast === */
   .toast {
@@ -292,7 +292,7 @@
   /* === Step Guide Cards === */
   .steps { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-top: 10px; }
   .step-card { background: rgba(255,255,255,0.02); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 14px; }
-  .step-num { display: inline-block; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 6px; background: var(--primary-glow); color: #60a5fa; font-weight: 700; font-size: 12px; margin-bottom: 8px; }
+  .step-num { display: inline-block; width: 22px; height: 22px; line-height: 22px; text-align: center; border-radius: 6px; background: var(--primary-glow); color: #35CBD9; font-weight: 700; font-size: 12px; margin-bottom: 8px; }
   .step-card h4 { margin: 0 0 4px; font-size: 13.5px; }
   .step-card p { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.55; }
 </style>
@@ -303,7 +303,7 @@
 <div id="app" class="wrap hidden">
   <header class="top">
     <div class="logo-box">
-      <div class="logo">CP</div>
+      <div class="logo"><svg viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="57" fill="#142D43"/><g transform="translate(34.92 32.3) scale(0.75)"><path d="M195.65 68.9 A96 96 0 1 0 195.65 187.1" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round"/><circle cx="55" cy="128" r="10" fill="#FFFFFF"/><path d="M83 128 L186 128" fill="none" stroke="#12B7C7" stroke-width="16" stroke-linecap="round"/><path d="M186 101 L236 128 L186 155 Z" fill="#12B7C7"/></g></svg></div>
       <span class="logo-ver" id="logoVer" title="内核版本"></span>
     </div>
     <div>
@@ -377,7 +377,7 @@
         <div class="step-card">
           <span class="step-num">3</span>
           <h4>导入客户端订阅</h4>
-          <p>前往「订阅中心」复制自适应链接（支持 V2Ray / Clash Mihomo / Sing-box），粘贴至客户端即可使用。</p>
+          <p>前往「订阅中心」复制自适应链接（支持 V2Ray / Clash Mihomo / Sing-box / Surge），粘贴至客户端即可使用。</p>
         </div>
       </div>
     </div>
@@ -522,7 +522,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         </div>
       </div>
 
-      <div class="row" style="margin:16px 0 0;padding:12px 14px;background:rgba(59,130,246,0.06);border:1px solid rgba(59,130,246,0.25);border-radius:10px">
+      <div class="row" style="margin:16px 0 0;padding:12px 14px;background:rgba(18,183,199,0.06);border:1px solid rgba(18,183,199,0.25);border-radius:10px">
         <span class="muted" style="color:var(--text-main)">
           不想用命令行？下载桌面版：内置优选与一键部署，图形界面操作。
         </span>
@@ -554,9 +554,13 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <label>Clash / Mihomo 专用订阅（YAML 格式，自动按节点来源分组）</label>
         <div class="row nowrap"><input class="mono" id="subClash" readonly /><button class="ghost" data-copy="subClash">复制链接</button></div>
       </div>
-      <div class="field" style="margin-bottom:0">
+      <div class="field">
         <label>Sing-box 专用订阅（JSON 1.12+ 规范，自动按节点来源分组）</label>
         <div class="row nowrap"><input class="mono" id="subSingbox" readonly /><button class="ghost" data-copy="subSingbox">复制链接</button></div>
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <label>Surge 专用订阅（完整 Profile，VLESS 需 Surge iOS 6.0.0+ / Mac 6.12.0+）</label>
+        <div class="row nowrap"><input class="mono" id="subSurge" readonly /><button class="ghost" data-copy="subSurge">复制链接</button></div>
       </div>
     </div>
 
@@ -706,7 +710,19 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <p class="tip">
           订阅仅会为上方勾选的协议形态生成节点。若勾选 Trojan 或 XHTTP，请确保下方对应的服务端入站开关处于启用状态。
           <br>全部未勾选，后端会回落到 VLESS + WebSocket（保证订阅不为空）。
-          <br>⚠️ <b>XHTTP 已可用</b>：上行改用 packet-up 分包、关闭 gRPC 头伪装（边缘不再返回 403），支持上下行分离与 H3 降级。
+           <br>⚠️ <b>XHTTP 已可用</b>：关闭 gRPC 头伪装（边缘不再返回 403），支持上下行分离与 H3 降级。上行模式在下方选择。
+         </p>
+       </div>
+
+      <div class="field">
+        <label for="cfgXhttpMode">XHTTP 上行模式</label>
+        <select id="cfgXhttpMode">
+          <option value="packet-up">packet-up（默认，兼容性最强）—— 上行拆成多个短 POST、下行独立 GET</option>
+          <option value="stream-one">stream-one（单请求全双工）—— 自定义域名 + 已开启 gRPC 的部署可能更稳</option>
+        </select>
+        <p class="tip">
+          packet-up 不依赖全双工，Cloudflare Pages / Workers 上通用；stream-one 在 CF 边缘会缓冲 POST 请求体，未开启 gRPC 时服务端看不到首包会死锁，普通 *.pages.dev 不要选。
+          切换后客户端更新订阅即可生效。
         </p>
       </div>
 
@@ -763,8 +779,8 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
             </div>
             <div class="field">
               <label>客户端 TLS 指纹伪装</label>
-              <input id="cfgFingerprint" class="mono" placeholder="chrome" />
-              <p class="tip">uTLS Fingerprint 指纹名。</p>
+              <select id="cfgFingerprint"><option value="">无（不伪装）</option><option value="chrome" selected>chrome</option><option value="firefox">firefox</option><option value="safari">safari</option><option value="ios">ios</option><option value="android">android</option><option value="edge">edge</option><option value="360">360</option><option value="qq">qq</option><option value="random">random</option></select>
+              <p class="tip">uTLS 指纹名；与 ECH 互斥（开启 ECH 时不下发）。</p>
             </div>
           </div>
         </div>
@@ -779,12 +795,12 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <div class="field">
           <label>链式代理</label>
           <textarea id="cfgProxyIp" class="mono" rows="3" placeholder="1.2.3.4:443"></textarea>
-          <p class="tip">连接此地址、转发到目标站（按下方调度模式参与选路）。</p>
+          <p class="tip">连接此地址、转发到目标站（按下方调度模式参与选路）。<b>家宽出口填这里</b>：填已跑 SOCKS5/HTTP 代理的端点，如 <code>socks5://user:pass@host:1080</code>，出口即代理的家宽 IP；只有裸 IP、没跑代理服务的地址在这里不生效。</p>
         </div>
         <div class="field">
           <label>自定义反代入口池</label>
           <textarea id="cfgRelayPool" class="mono" rows="3" placeholder="1.2.3.4:443&#10;relay.example.com:443"></textarea>
-          <p class="tip">自配第三方反代入口，优先于内置反代；直连/优选失败、Cloudflare 网段目标时启用。此处留空时内核自带一批实测可用的出厂入口（与你写的条目按行合并），所以删空保存也不会失去兜底。</p>
+          <p class="tip">自配第三方反代入口，优先于内置反代；内置入口每日体检更新（无需重新部署）。目标落在 Cloudflare 网段、直连全部失败或直连假活（连上收不到数据）时启用。<b>不要把 SOCKS5/HTTP 家宽代理填这里</b>——它只认 443 的 SNI 透传入口，代理协议会被当域名解析而失效；家宽出口请填左侧「链式代理」。</p>
         </div>
         <div class="field">
           <label>固定落地 IP / 固定反代入口</label>
@@ -812,8 +828,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
         <p class="tip">
           「仅代理」保证出口 IP 与配置一致（直连会暴露 Cloudflare 原生出口）。
           代理全部失败时会尝试<b>反代入口池</b>（同样是第三方出口），仍失败则报错。
-          四种模式改变的是<b>候选优先级与回退顺序</b>，不是简单开关：代理与直连不会混进同一竞速池，
-          因此不会出现「直连先成功、出口 IP 与预期不符」。
+          四种模式改变的是<b>候选优先级与回退顺序</b>，不是简单开关：代理与直连不会混进同一竞速池。
         </p>
         <p class="tip">
           IPv6 支持边界：入站可解析 IPv6 目标，SOCKS5 与 HTTP CONNECT 上游也可写 IPv6 地址；
@@ -856,7 +871,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
       <div class="switch-box">
         <div class="sw-info">
           <label class="sw-title" for="cfgEchOn">下发客户端 ECH（Encrypted Client Hello）配置</label>
-          <div class="sw-desc">在订阅中注入 ECH 参数以加密 TLS 握手中的真实 SNI 域名（需 Mihomo / Sing-box 1.13+ / v2rayN 等客户端内核支持）。</div>
+          <div class="sw-desc">在 <b>Clash 订阅</b>与<b>分享链接</b>里注入 ECH 参数，加密 TLS 握手中的真实 SNI 域名。两条内核限制：<b>① 开启后 Clash 订阅不再下发 client-fingerprint</b>（uTLS 指纹与 ECH 不能共存，同时开启会让所有节点握手失败）；<b>② sing-box 订阅不下发 ECH</b>（该字段 1.13 才有，旧内核会对整份配置报未知字段，导入后一个节点都没有）。</div>
         </div>
         <input type="checkbox" id="cfgEchOn" />
       </div>
@@ -886,22 +901,19 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
           </p>
         </div>
         <div class="field">
-          <label>ECH 公共引导域名（留空默认 cloudflare-ech.com）</label>
-          <input id="cfgEchHost" class="mono" placeholder="cloudflare-ech.com" /><p class="tip">留空使用默认域名。</p>
+          <label>无响应换入口上限（1-8，默认 2）</label>
+          <select id="cfgRelayRedial"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option></select>
+          <p class="tip">
+            直连能连上、但收不到数据时，切换到反代入口重试的次数上限。
+            每次重试 = 解析 + 建连竞速，会叠加延迟与 CPU。
+            调大可提高极少数难连目标的成功率；调小更省资源。
+          </p>
         </div>
-        <div class="field"><label>ECH DoH 查询地址（留空使用客户端默认）</label><input id="cfgEchDns" class="mono" placeholder="https://223.5.5.5/dns-query" /><p class="tip">留空使用客户端默认。</p></div>
-      </div>
-
-      <!--
-        隐藏同步复选框
-
-        保留旧版 DOM ID（#cfgTrojanOn / #cfgXhttpOn）以维持 100% 兼容，
-        但不再作为用户可操作控件 —— 真正的开关只有「入站配置」页那一份，
-        这里单向跟随它（见 bind() 里的 change 监听）。
-      -->
-      <div class="hidden">
-        <input type="checkbox" id="cfgTrojanOn" />
-        <input type="checkbox" id="cfgXhttpOn" />
+        <div class="field">
+          <label>ECH 公共引导域名</label>
+          <input id="cfgEchHost" class="mono" placeholder="cloudflare-ech.com" disabled /><p class="tip">留空使用默认域名。客户端从这个域名的 HTTPS 记录里取 ECH 配置。</p>
+        </div>
+        <div class="field"><label>ECH DoH 查询地址</label><input id="cfgEchDns" class="mono" placeholder="https://223.5.5.5/dns-query" disabled /><p class="tip">留空最稳。填了但该 DoH 连不上时，mihomo 会因查不到 ECH 配置而拒绝连接（表现为所有节点失效），不确定请勿填写。</p></div>
       </div>
 
       <div class="row end" style="margin-top:12px"><button class="primary" id="btnSaveAdvanced">保存出站与高级配置</button></div>
@@ -928,7 +940,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
 <div id="login" class="login-wrap hidden">
   <div class="card">
     <div class="login-head">
-      <div class="logo">CP</div>
+      <div class="logo"><svg viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="57" fill="#142D43"/><g transform="translate(34.92 32.3) scale(0.75)"><path d="M195.65 68.9 A96 96 0 1 0 195.65 187.1" fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round"/><circle cx="55" cy="128" r="10" fill="#FFFFFF"/><path d="M83 128 L186 128" fill="none" stroke="#12B7C7" stroke-width="16" stroke-linecap="round"/><path d="M186 101 L236 128 L186 155 Z" fill="#12B7C7"/></g></svg></div>
       <span class="logo-ver" title="内核版本"></span>
       <h2 style="justify-content:center;font-size:18px">CFPilot 管理控制台</h2>
       <p class="muted" style="margin:4px 0 0">请输入管理员密码以解锁面板配置</p>
@@ -953,35 +965,38 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     --bg-input: #eef2f7;
     --bg-hover: rgba(0, 0, 0, 0.04);
     --border: rgba(15, 23, 42, 0.12);
-    --border-focus: #2563eb;
+    --border-focus: #0C8C99;
     --text-main: #0f172a;
     --text-secondary: #475569;
     --text-muted: #94a3b8;
-    --primary: #2563eb;
-    --primary-hover: #1d4ed8;
-    --primary-glow: rgba(37, 99, 235, 0.14);
-    --accent: #4f46e5;
+    --primary: #0C8C99;
+    --primary-hover: #0A7480;
+    --primary-fill: #0A7480;
+    --primary-fill-hover: #086069;
+    --primary-on-fill: #FFFFFF;
+    --primary-glow: rgba(12, 140, 153, 0.14);
+    --accent: #0A7480;
     --ok: #059669; --ok-bg: rgba(5, 150, 105, 0.12);
     --warn: #d97706; --warn-bg: rgba(217, 119, 6, 0.14);
     --err: #dc2626; --err-bg: rgba(220, 38, 38, 0.12);
     --shadow: 0 10px 30px -12px rgba(15, 23, 42, 0.18);
     background-color: var(--bg-base);
     background-image:
-      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(37, 99, 235, 0.10), transparent),
-      radial-gradient(ellipse 50% 40% at 85% 10%, rgba(79, 70, 229, 0.07), transparent);
+      radial-gradient(ellipse 80% 50% at 50% -15%, rgba(12, 140, 153, 0.10), transparent),
+      radial-gradient(ellipse 50% 40% at 85% 10%, rgba(10, 116, 128, 0.07), transparent);
   }
   body.light nav.tabs { background: #ffffff; }
   body.light button:not(.primary):not(.danger) { background: #e5eaf2; color: var(--text-main); }
   body.light button:not(.primary):not(.danger):hover:not(:disabled) { background: #d5dde8; }
   body.light button.ghost { background: #ffffff; border-color: var(--border); }
   body.light button.ghost:hover:not(:disabled) { background: #eef2f7; border-color: rgba(15, 23, 42, 0.22); }
-  body.light button.primary { color: #fff; }
+  body.light button.primary { color: var(--primary-on-fill); }
   body.light label { color: #334155; }
   body.light input[readonly] { background: #eef2f7; color: #334155; }
   body.light th { background: #f6f8fc; color: var(--text-secondary); }
   body.light tbody tr:hover { background: rgba(15, 23, 42, 0.035); }
-  body.light pre.cmd { background: #f6f8fc; color: #1d4ed8; }
-  body.light code, body.light code.inline { color: #1d4ed8; background: var(--bg-input); }
+  body.light pre.cmd { background: #f6f8fc; color: #0A7480; }
+  body.light code, body.light code.inline { color: #0A7480; background: var(--bg-input); }
   body.light .fold { background: rgba(255, 255, 255, 0.75); }
   body.light .fold > summary { color: #334155; }
   body.light .fold > summary:hover { background: var(--bg-hover); color: var(--text-main); }
@@ -989,9 +1004,9 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
   body.light .step-card,
   body.light .source,
   body.light .switch-box { background: rgba(15, 23, 42, 0.02); }
-  body.light .source.on { background: rgba(37, 99, 235, 0.06); border-color: rgba(37, 99, 235, 0.45); }
+  body.light .source.on { background: rgba(12, 140, 153, 0.06); border-color: rgba(12, 140, 153, 0.45); }
   body.light .pill { background: rgba(15, 23, 42, 0.04); }
-  body.light .tip { background: rgba(37, 99, 235, 0.06); }
+  body.light .tip { background: rgba(12, 140, 153, 0.06); }
   body.light .toast { background: #ffffff; border-color: rgba(15, 23, 42, 0.12); color: var(--text-main); }
   body.light .tag { border-color: var(--border); }
 </style>
@@ -1288,8 +1303,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     var xhttpEnabled = c.enableXhttp !== false;
     $('cfgEnableTrojan').checked = trojanEnabled;
     $('cfgEnableXhttp').checked = xhttpEnabled;
-    $('cfgTrojanOn').checked = trojanEnabled;
-    $('cfgXhttpOn').checked = xhttpEnabled;
+    $('cfgXhttpMode').value = c.xhttpMode === 'stream-one' ? 'stream-one' : 'packet-up';
 
     $('cfgAdd').value = c.add || '';
     $('cfgAddApi').value = c.addApi || '';
@@ -1303,11 +1317,15 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     // 代理调度模式：读不懂的值一律回落 'only'（与后端 normalizeProxyMode 一致）
     $('cfgProxyMode').value = c.proxyMode || 'only';
     $('cfgBuiltinRelay').checked = c.useBuiltinRelay !== false;
-    $('cfgFingerprint').value = c.clientFingerprint || 'chrome';
+    var fpSelect = $('cfgFingerprint');
+    var fp = c.clientFingerprint == null ? 'chrome' : String(c.clientFingerprint).trim().toLowerCase();
+    var fpKnown = Array.prototype.map.call(fpSelect.options, function (o) { return o.value; });
+    fpSelect.value = fpKnown.indexOf(fp) >= 0 ? fp : 'chrome';
     $('cfgEchOn').checked = !!c.ech;
     $('cfgEchHost').value = c.echHost || 'cloudflare-ech.com';
     $('cfgEchDns').value = c.echDns || '';
-    $('cfgConcurrent').checked = !!c.concurrentDial;
+    syncEchFields();
+    $('cfgConcurrent').checked = c.concurrentDial !== false;
     $('cfgResolvePreferred').checked = c.resolvePreferred !== false;
     $('cfgAggressiveRedial').checked = !!c.aggressiveRedial;
     $('cfgDataBudget').value = c.dataBudgetMB || 0;
@@ -1319,6 +1337,13 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
     $('officialCount').value = c.officialCount || 20;
     $('domainCount').value = c.domainCount || 10;
     syncSourceCards();
+    captureAdvancedBaseline();
+  }
+
+  function syncEchFields() {
+    var on = $('cfgEchOn').checked;
+    $('cfgEchHost').disabled = !on;
+    $('cfgEchDns').disabled = !on;
   }
 
   function syncSourceCards() {
@@ -1481,6 +1506,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
       $('subBase64').value = pending;
       $('subClash').value = pending;
       $('subSingbox').value = pending;
+      $('subSurge').value = pending;
       return;
     }
     var ident = signedMode ? token : uuid;
@@ -1490,15 +1516,17 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
       $('subBase64').value = hint;
       $('subClash').value = hint;
       $('subSingbox').value = hint;
+      $('subSurge').value = hint;
       return;
     }
     var base = location.origin + '/sub/' + encodeURIComponent(ident);
     // 自适应地址：不带 target 参数，由服务端按 User-Agent 判定格式
-    // （见 worker-core 的 resolveFormatByUserAgent：Clash→YAML、Sing-box→JSON、其余→Base64）
+    // （见 worker-core 的 resolveFormatByUserAgent：Clash→YAML、Sing-box→JSON、Surge→Profile、其余→Base64）
     $('subAdaptive').value = base;
     $('subBase64').value = base + '?target=base64';
     $('subClash').value = base + '?target=clash';
     $('subSingbox').value = base + '?target=singbox';
+    $('subSurge').value = base + '?target=surge';
   }
 
   // === [Module 5: Event Listeners & User Actions] ===
@@ -1517,14 +1545,54 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
   }
 
   /**
-   * 「出站与高级」页的统一保存。
+   * 「出站与高级」页（出站路由 + 远程订阅源）的字段清单。
    *
-   * 该页包含两张卡片（出站路由 / 远程订阅源），历史上各有一个保存按钮，
-   * 用户改完上半部分顺手点底部的按钮就会漏存上半部分。
-   * 现在两个按钮都调用本函数 —— 一次性提交本页**全部**字段。
+   * 保存时只提交相对加载时的**改动字段**：
+   *   - 两个保存按钮共用本页数据，改上半部分点下方按钮也不会漏存；
+   *   - 没改过的字段不进请求体，别的页面同时保存时不会被本页旧值盖回去。
+   * 入站字段（enableTrojan / enableXhttp 等）归「入站配置」页，这里不提交。
    */
-  function saveAllAdvancedAndRemote(msg) {
-    return saveConfig({
+  var ADVANCED_FIELDS = [
+    { key: 'proxyIp', id: 'cfgProxyIp' },
+    { key: 'socks5', id: 'cfgSocks5' },
+    { key: 'httpProxy', id: 'cfgHttpProxy' },
+    { key: 'nat64', id: 'cfgNat64' },
+    { key: 'relayPool', id: 'cfgRelayPool' },
+    { key: 'pinnedHosts', id: 'cfgPinnedHosts' },
+    { key: 'proxyMode', id: 'cfgProxyMode' },
+    { key: 'useBuiltinRelay', id: 'cfgBuiltinRelay', bool: true },
+    { key: 'clientFingerprint', id: 'cfgFingerprint' },
+    { key: 'resolvePreferred', id: 'cfgResolvePreferred', bool: true },
+    { key: 'aggressiveRedial', id: 'cfgAggressiveRedial', bool: true },
+    { key: 'ech', id: 'cfgEchOn', bool: true },
+    { key: 'echHost', id: 'cfgEchHost' },
+    { key: 'echDns', id: 'cfgEchDns' },
+    { key: 'concurrentDial', id: 'cfgConcurrent', bool: true },
+    { key: 'dataBudgetMB', id: 'cfgDataBudget' },
+    { key: 'relayRedialMax', id: 'cfgRelayRedial' },
+    { key: 'addApi', id: 'cfgAddApi' },
+    { key: 'addCsv', id: 'cfgAddCsv' }
+  ];
+  var advancedBaseline = null;
+
+  /** 只取当前 DOM 原始值，用于和加载时快照比较（复选框取 checked）。 */
+  function readAdvancedRaw() {
+    var raw = {};
+    ADVANCED_FIELDS.forEach(function (f) {
+      var el = $(f.id);
+      if (!el) return;
+      raw[f.key] = f.bool ? el.checked : el.value;
+    });
+    return raw;
+  }
+
+  function captureAdvancedBaseline() {
+    advancedBaseline = readAdvancedRaw();
+  }
+
+  /** 按提交格式归一化本页全部字段（与后端校验同口径）。 */
+  function advancedPayload() {
+    return {
       proxyIp: $('cfgProxyIp').value,
       socks5: $('cfgSocks5').value.trim(),
       httpProxy: $('cfgHttpProxy').value.trim(),
@@ -1533,7 +1601,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
       pinnedHosts: $('cfgPinnedHosts').value.trim(),
       proxyMode: $('cfgProxyMode').value,
       useBuiltinRelay: $('cfgBuiltinRelay').checked,
-      clientFingerprint: $('cfgFingerprint').value.trim() || 'chrome',
+      clientFingerprint: $('cfgFingerprint').value,
       resolvePreferred: $('cfgResolvePreferred').checked,
       aggressiveRedial: $('cfgAggressiveRedial').checked,
       ech: $('cfgEchOn').checked,
@@ -1547,12 +1615,33 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
       enableXhttp: $('cfgEnableXhttp').checked,
       addApi: $('cfgAddApi').value,
       addCsv: $('cfgAddCsv').value
-      // ⚠️ 订阅准入参数（dls / maxLatency / maxNodes）**不再从这里提交**：
-      // 它们的输入框随「订阅生成参数」卡片一起移除了，而本函数是
-      // 「出站与高级」页与「远程订阅源」页共用的保存入口。
-      // 不提交 ⇒ `mergeConfig` 不覆盖 ⇒ 用户原先设过的值原样保留
-      // （这三个字段仍可通过配置导入 / API 修改）。
-    }, msg || '出站与远程池配置已保存');
+    };
+  }
+
+  /** 只收集用户改过的字段，避免把本页未动的旧值覆盖到其它页面刚保存的配置。 */
+  function changedAdvancedPatch() {
+    var now = readAdvancedRaw();
+    var payload = advancedPayload();
+    var patch = {};
+    ADVANCED_FIELDS.forEach(function (f) {
+      if (!Object.prototype.hasOwnProperty.call(now, f.key)) return;
+      if (advancedBaseline && advancedBaseline[f.key] === now[f.key]) return;
+      patch[f.key] = payload[f.key];
+    });
+    return patch;
+  }
+
+  function saveAllAdvancedAndRemote(msg) {
+    if (!advancedBaseline) {
+      toast('配置尚未加载完成，请刷新后重试', true);
+      return;
+    }
+    var patch = changedAdvancedPatch();
+    if (Object.keys(patch).length === 0) {
+      toast('没有需要保存的改动');
+      return;
+    }
+    return saveConfig(patch, msg || '出站与远程池配置已保存');
   }
 
   function bind() {
@@ -1647,12 +1736,7 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
 
     // 入站协议开关：收敛到「入站配置」页的唯一入口
     //
-    // #cfgTrojanOn / #cfgXhttpOn 是旧版「高级」页里的同义开关，
-    // 与本页的 #cfgEnableTrojan / #cfgEnableXhttp 状态不同步会互相覆盖。
-    // 现在它们退化为隐藏的同步影子：**单向**跟随本页开关，
-    // 保存时也只读本页开关（见 saveAllAdvancedAndRemote）。
-    $('cfgEnableTrojan').addEventListener('change', function () { $('cfgTrojanOn').checked = this.checked; });
-    $('cfgEnableXhttp').addEventListener('change', function () { $('cfgXhttpOn').checked = this.checked; });
+    $('cfgEchOn').addEventListener('change', syncEchFields);
 
     // 随机生成 UUID 按钮
     $('btnGenUuid').addEventListener('click', function () {
@@ -1728,7 +1812,8 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
           $('cfgVarTrojan').checked ? 'trojan' : ''
         ].filter(Boolean).join(','),
         enableTrojan: $('cfgEnableTrojan').checked,
-        enableXhttp: $('cfgEnableXhttp').checked
+        enableXhttp: $('cfgEnableXhttp').checked,
+        xhttpMode: $('cfgXhttpMode').value
       }, '入站配置已保存');
     });
 
@@ -1906,4 +1991,3 @@ cfpilot scan --host &lt;数据面域名&gt; --panel &lt;控制面域名&gt;</pre
 </script>
 </body>
 </html>
-

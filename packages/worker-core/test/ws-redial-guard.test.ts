@@ -15,7 +15,11 @@ import { createHash } from 'node:crypto'
 const dialMock = vi.hoisted(() => vi.fn())
 const relayMock = vi.hoisted(() => vi.fn())
 vi.mock('../src/outbound/dial', () => ({ dial: dialMock }))
-vi.mock('../src/outbound/relay', () => ({ collectRelayEndpoints: relayMock }))
+vi.mock('../src/outbound/relay', async (importOriginal) => {
+  // 只替换「候选收集」，选路排序用真实实现（回归测试要看真实顺序）
+  const actual = await importOriginal<typeof import('../src/outbound/relay')>()
+  return { ...actual, collectRelayEndpoints: relayMock }
+})
 
 const { handleWebSocket, recentCloses, recentSessions, diagnosticCounters } = await import('../src/protocols/websocket-self')
 const { uuidToBytes } = await import('../src/protocols/vless')

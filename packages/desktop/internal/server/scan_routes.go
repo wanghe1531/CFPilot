@@ -214,6 +214,13 @@ type scanRequest struct {
 
 	// 自定义候选（留空则自动从网段采样）
 	Candidates string `json:"candidates"`
+	// MergedSources 是选中参与本次优选的数据源清单 ID。
+	//
+	// 与 Candidates 可以同时存在：清单地址与手填地址合并去重后一起测，
+	// 结果按来源分组，用户才能看到「清单比网段采样快多少」。
+	MergedSources []string `json:"mergedSources"`
+	// SampleSources 为 true 表示即使给了 Candidates 也要追加网段采样。
+	SampleSources bool `json:"sampleSources"`
 	// 端口，默认 443
 	Port int `json:"port"`
 
@@ -279,18 +286,26 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 	host = strings.TrimPrefix(host, "http://")
 	host = strings.TrimSuffix(host, "/")
 
-	// 候选：用户给了就用用户的，否则从网段采样
-	var candidates []string
-	if strings.TrimSpace(req.Candidates) != "" {
-		candidates = scan.ParseCandidateList(req.Candidates)
-		// ⚠️ 自定义清单是「有多少就试多少」，没有采样预算兜着。
+	// 候选来源：网段采样 / 手填列表 / 数据源清单三者可同时生效。
+	//
+	// 「补采网段」判据：**三种来源一个都没给**时才补默认采样，
+	// 或者界面明确要求合并采样（SampleSources=true）。
+	//
+	// ⚠️ 不能只看 customRaw == ""：用户只勾数据源清单（没勾自定义列表）时，
+	// customRaw 也是空的，旧判据会误判成「没给候选」而追加 6556 个网段采样，
+	// 结果候选里混进大量未勾选来源的地址（界面却显示网段采样已置灰）。
+	customRaw := strings.TrimSpace(req.Candidates)
+	sourceIDs := normalizeSourceIDs(req.MergedSources)
+	wantSample := shouldSampleCandidates(customRaw, sourceIDs, req.SampleSources)
+	if customRaw != "" {
+		// ⚠️ 手填清单是「有多少就试多少」，没有采样预算兜着。
 		// 一次几万个候选 = 对几万个边缘 IP 逐个握手：
 		// 本机扛不住，也会成为平台风控的典型特征。
-		if len(candidates) > maxCustomCandidates {
+		if got := len(scan.ParseCandidateList(customRaw)); got > maxCustomCandidates {
 			writeJSON(w, http.StatusBadRequest, map[string]any{
 				"error": fmt.Sprintf(
-					"自定义候选 %d 个，超过上限 %d —— 请分批，或改用「默认（网段采样）」",
-					len(candidates), maxCustomCandidates),
+					"手填候选 %d 个，超过上限 %d —— 请分批；清单来源请用「数据源清单」选择，不占这条上限",
+					got, maxCustomCandidates),
 			})
 			return
 		}
@@ -299,7 +314,7 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 	// 上下文要在生成候选与结束保存之间保持同一份（观测是在扫描过程中写入的）。
 	adaptive := s.prepareAdaptive()
 
-	// ---- 地址族解析（auto → v4 / both）----
+	// ⚠️ 运行态从这里就开始登记，而不是等建连阶段。
 	//
 	// 顺序与 CLI 的 resolveCandidatePlan 一致：先查 AAAA 拿活跃前缀，
 	// 再做金丝雀预检，最后按结论决定 v6 参不参与。
@@ -347,6 +362,99 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 	s.scan.cancel = cancel
 	s.scan.mu.Unlock()
 	s.setScanProgressStart(host)
+
+	// 还没走到后台扫描就返回（参数错误 / 取消 / 拉清单失败）时释放运行态，
+	// 否则下一次点「开始优选」会一直撞「已有扫描正在进行」。
+	started := false
+	defer func() {
+		if started {
+			return
+		}
+		stopped := ctx.Err() != nil
+		s.scan.mu.Lock()
+		s.scan.running = false
+		s.scan.cancel = nil
+		// 没进入建连就退出（参数被拒 / 拉清单失败 / 被取消）时，
+		// 状态不能一直停在「处理中、未结束」——/api/scan/status 会一直报 running=false、finished=false。
+		if s.scan.hasState && !s.scan.finished {
+			s.scan.finished = true
+			s.scan.ok = false
+			if stopped {
+				s.scan.stage = "已停止"
+				s.scan.text = "已停止"
+			} else {
+				s.scan.stage = "未启动"
+				s.scan.text = "未启动"
+			}
+		}
+		s.scan.mu.Unlock()
+		cancel()
+	}()
+	s.setScanProgressStart(host)
+
+	// ---- 地址族解析（auto → v4 / both）----
+	//
+	// 顺序与 CLI 的 resolveCandidatePlan 一致：先查 AAAA 拿活跃前缀，
+	// 再做金丝雀预检，最后按结论决定 v6 参不参与。
+	// ⚠️ 预检**只读**：失败时既不生成 v6 候选，也不写任何负向观测。
+	family, ipv6Env, extraIPv6 := s.resolveFamily(req.Family, host)
+
+	// 选了机房地区时，若所选机房不可能落在任何 IPv6 活跃段上，就跳过 v6。
+	//
+	// 根因：IPv6 活跃段表实测只覆盖 AMS/FRA/SIN/SJC（见 scan.ipv6ActiveColos），
+	// 选 TW/JP/KR/HK 这类东亚机房时，v6 候选 100% 不可能命中筛选 —— 它们
+	// 只会挤占阶段二名额，并在「东亚 v4 全失败」时借放宽逻辑混进结果，
+	// 表现为「选了日本却出现法兰克福」。让它们从源头不进入采样即可。
+	//
+	// 判据用机房交集而非硬编码「东亚」，所以将来权重表加了 NRT 段会自动生效。
+	if len(req.Countries) > 0 && family != "v4" {
+		want := scan.ExpandCountryFilter(req.Countries)
+		if !scan.ColosCanUseIPv6(want) {
+			family = "v4"
+			extraIPv6 = nil
+			s.logLevel("所选地区在 IPv6 活跃段没有对应机房，已跳过 IPv6 采样（避免其它地区节点混入）", "info")
+		}
+	}
+
+	var sample []string
+	if wantSample {
+		sampleNum := req.Sample
+		if sampleNum <= 0 {
+			sampleNum = 500
+		}
+		sample = s.sampleCandidates(adaptive, sampleNum, len(req.Countries) > 0, family, extraIPv6)
+	}
+	// 拉清单放在建连之前：慢来源只推迟开始，不改变校验阶段的计时口径。
+	// 用扫描上下文派生：这一步也在「停止优选」的管辖范围内。
+	if len(sourceIDs) > 0 {
+		s.setScanProgressNote(fmt.Sprintf("正在取回 %d 份清单…", len(sourceIDs)))
+	}
+	fetchCtx, fetchCancel := context.WithTimeout(ctx, candidateSourceTimeout)
+	batch := s.buildSourceBatch(fetchCtx, sample, customRaw, sourceIDs)
+	fetchCancel()
+	if ctx.Err() != nil {
+		// 200 + canceled：适配层据此立刻结束等待，不必再等 scan-result
+		// （此时后台还没启动，根本不会有结果事件）。
+		writeJSON(w, http.StatusOK, map[string]any{
+			"started": false, "canceled": true, "error": "已停止本次优选",
+		})
+		return
+	}
+	// 清单解析出的候选数（不是取回的清单份数）：取回 1 份并解析出 14 个地址时是 14。
+	sourceParsed := 0
+	for _, c := range batch.Counts {
+		sourceParsed += c.Count
+	}
+	if err := candidateSourcePlanError(len(sample), len(scan.ParseCandidateList(customRaw)), sourceIDs, sourceParsed); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	candidates := batch.List
+	if len(candidates) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "未能生成候选 IP"})
+		return
+	}
+	s.logLevel(fmt.Sprintf("候选 %d 个，来源：%s", len(candidates), strings.Join(batch.Labels, " / ")), "info")
 
 	// 进度节流器（见 scan.ProgressThrottle）
 	throttle := scan.NewProgressThrottle()
@@ -426,6 +534,7 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	started = true
 	go func() {
 		defer func() {
 			s.scan.mu.Lock()
@@ -453,6 +562,17 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 		}()
 
 		sum, err := scan.Run(ctx, opt)
+		// 取消优先于一切结果处理：阶段一是逐候选并行探针，
+		// 取消后 scan.Run 可能带着部分结果正常返回，
+		// 不放行的话用户按了「停止」仍会看到一批「少而快」的假结果并写进历史。
+		if ctx.Err() != nil {
+			s.markScanCanceled()
+			s.logLevel("已停止本次优选，结果未保存", "warn")
+			s.events.publish("scan-result", map[string]any{
+				"ok": false, "canceled": true, "error": "已停止本次优选",
+			})
+			return
+		}
 		if err != nil {
 			s.finishScanProgressState(false)
 			s.logLevel("优选失败："+err.Error(), "err")
@@ -463,7 +583,11 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// 转成界面期望的形态
+		// 转成界面期望的形态。
+		//
+		// source 是该候选的来路标签（网段采样 / 自定义列表 / 清单名）：
+		// 结果表用它分组，界面据此算出「哪种来源更快」——
+		// 这是把清单价值讲清楚的唯一依据，不写死任何形容词。
 		entries := make([]map[string]any, 0, len(sum.Entries))
 		for _, e := range sum.Entries {
 			entries = append(entries, map[string]any{
@@ -474,6 +598,7 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 				"latency": e.Latency,
 				"tlsMs":   e.TLSMs,
 				"speed":   e.Speed,
+				"source":  batch.Input[e.IP],
 				// TCP 建连耗时与测速峰值：界面「TCP(ms)」列与质量报告要用。
 				"tcpMs":     e.TCPMs,
 				"peakSpeed": e.PeakSpeed,
@@ -492,6 +617,8 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 			// 地址族与 IPv6 环境预检结论：界面据此提示「为什么这次没有 v6 节点」
 			"family":  family,
 			"ipv6Env": ipv6Env,
+			// 按来源分组的候选数与实测均速：界面「用清单再跑一次」的对比行用它
+			"sourceSummaries": summarizeSources(batch, sum.Entries),
 		}
 
 		// ---- 结果明细分条打到日志----
@@ -559,6 +686,18 @@ func (s *Server) handleScanRun(w http.ResponseWriter, r *http.Request) {
 		"candidates": len(candidates),
 		"note":       "扫描已开始，进度会通过 SSE 实时推送",
 	})
+}
+
+// shouldSampleCandidates 决定本次优选是否追加默认网段采样。
+//
+// 三种来源（网段采样 / 自定义列表 / 数据源清单）一个都没有时补采样，
+// 保证「什么都没勾」也能跑出结果；用户显式给了任一来源时只尊重所选，
+// 除非界面明确要求把网段采样也合并进来。
+func shouldSampleCandidates(customRaw string, sourceIDs []string, sampleSources bool) bool {
+	if sampleSources {
+		return true
+	}
+	return strings.TrimSpace(customRaw) == "" && len(sourceIDs) == 0
 }
 
 // resolveFamily 解析地址族（auto → v4 / both），并给出 IPv6 环境预检结论。
@@ -704,10 +843,38 @@ func (s *Server) handleScanDetectHost(w http.ResponseWriter, r *http.Request) {
 	if nodeHost.Stale {
 		s.logf("⚠ 部署清单里记的数据面域名（" + nodeHost.ManifestValue + "）与平台实际绑定的不一致，已按平台实际值为准")
 	}
+	// warning 一并返回：项目读不到 / 确实没绑自定义域名时，界面要能说明原因，
+	// 否则用户「明明绑了域名却识别成 pages.dev」时完全无从判断。
+	warning := nodeHost.Warning
+
+	// 数据面有自定义域名、控制面却还是 pages.dev → 几乎一定是「只绑了一个项目」。
+	//
+	// 这是最容易踩的坑：两个 Pages 项目要**各自**绑域名，
+	// 而面板登录与回填只能打控制面。用户在数据面上绑好域名后，
+	// 会以为回填也会走它 —— 结果打到 pages.dev，在部分网络下直接 TLS 握手超时。
+	if strings.Contains(nodeHost.Source, "自定义") {
+		ctrlCtx, cancelCtrl := nodeHostContext(ctx)
+		ctrl := s.resolveControlHost(ctrlCtx, client, profile.AccountID, &m)
+		cancelCtrl()
+		if strings.HasSuffix(strings.ToLower(ctrl.Host), ".pages.dev") {
+			extra := "回填与面板登录走的是控制面（" + ctrl.Host + "），那边的自定义域名还没绑。" +
+				"两个 Pages 项目需要各自绑定域名。"
+			if warning == "" {
+				warning = extra
+			} else {
+				warning += "\n" + extra
+			}
+		}
+	}
+
+	if warning != "" {
+		s.logLevel(warning, "warn")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"host":   nodeHost.Host,
-		"source": nodeHost.Source,
-		"stale":  nodeHost.Stale,
+		"host":    nodeHost.Host,
+		"source":  nodeHost.Source,
+		"stale":   nodeHost.Stale,
+		"warning": warning,
 	})
 }
 
@@ -848,10 +1015,19 @@ func (s *Server) handleScanPushResults(w http.ResponseWriter, r *http.Request) {
 	}
 	url := scan.DefaultCallbackURL(host)
 	res := scan.PostResultsTo(ctx, url, tok.Token, req.Lines, req.Mode, target, 20*time.Second)
+	if res.Proxy != "" {
+		s.logf("回填经代理：" + res.Proxy)
+	}
 	if !res.OK {
+		msg := "回填失败：" + res.Error
+		// pages.dev 在部分网络不可达（真机：TLS handshake timeout）。
+		// 这种情况下唯一的解法是给控制面绑自定义域名，所以直接说出来。
+		if strings.Contains(host, ".pages.dev") {
+			msg += "（回填目标是控制面的 pages.dev 生产域名，部分网络会被阻断；请给控制面项目绑定自定义域名后重试，数据面域名不能用于面板接口）"
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":    false,
-			"error": "回填失败：" + res.Error,
+			"error": msg,
 		})
 		return
 	}
@@ -881,7 +1057,18 @@ func (s *Server) resolvePanelAccess(ctx context.Context, profile *store.Profile)
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return nil, "", ""
 	}
-	host := normalizePagesHost(m.ControlSubdomain)
+	// 控制面域名：平台绑定优先（自定义域名），清单里的 pages.dev 只作兜底。
+	// pages.dev 在部分网络下 TLS 握手超时，绑了自定义域名却回填到 pages.dev 必然失败。
+	hostCtx, cancelHost := nodeHostContext(ctx)
+	controlHost := s.resolveControlHost(hostCtx, client, profile.AccountID, &m)
+	cancelHost()
+	if controlHost.Warning != "" {
+		s.logLevel(controlHost.Warning, "warn")
+	}
+	if controlHost.Host != "" {
+		s.logf(fmt.Sprintf("回填目标（控制面）：%s（来源：%s）", controlHost.Host, controlHost.Source))
+	}
+	host := controlHost.Host
 	pw := strings.TrimSpace(m.Credentials.PanelPassword)
 	return &m, host, pw
 }
@@ -939,9 +1126,9 @@ func (s *Server) handleScanScannerToken(w http.ResponseWriter, r *http.Request) 
 	//
 	// 早期实现直接用了 req.Host（数据面），于是拿数据面去登录，
 	// 拿到 Welcome 页，报「令牌响应解析失败：<!DOCTYPE html>...」。
+	client := cfapi.New(cfapi.Options{Token: profile.CfToken, APIBase: s.cfBase})
 	var manifest *deploy.Manifest
 	if strings.TrimSpace(profile.KVNamespaceID) != "" {
-		client := cfapi.New(cfapi.Options{Token: profile.CfToken, APIBase: s.cfBase})
 		if raw, ok := client.GetKVValue(ctx, profile.AccountID, profile.KVNamespaceID, deploy.ManifestKey); ok && strings.TrimSpace(raw) != "" {
 			var m deploy.Manifest
 			if json.Unmarshal([]byte(raw), &m) == nil {
@@ -957,7 +1144,14 @@ func (s *Server) handleScanScannerToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	host := normalizePagesHost(manifest.ControlSubdomain)
+	// 控制面域名同样「平台绑定优先」：绑了自定义域名的用户不该被 TLS 握手超时挡住。
+	hostCtx, cancelHost := nodeHostContext(ctx)
+	controlHost := s.resolveControlHost(hostCtx, client, profile.AccountID, manifest)
+	cancelHost()
+	if controlHost.Warning != "" {
+		s.logLevel(controlHost.Warning, "warn")
+	}
+	host := controlHost.Host
 	// 兼容：如果清单里控制面空着但用户传了个看起来像控制面的域名
 	if host == "" {
 		candidate := strings.TrimSpace(req.Host)
@@ -996,6 +1190,9 @@ func (s *Server) handleScanScannerToken(w http.ResponseWriter, r *http.Request) 
 
 	// ---- 登录并取令牌 ----
 	res := scan.FetchScannerToken(ctx, host, password, 25*time.Second)
+	if res.Proxy != "" {
+		s.logf("面板登录经代理：" + res.Proxy)
+	}
 	if !res.OK {
 		s.logLevel("获取扫描令牌失败："+res.Error, "warn")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": res.Error})

@@ -11,6 +11,7 @@ import { CloudflareClient } from '../deploy/cf-api'
 import type { CloudflareAccount } from '../deploy/cf-api'
 import { findAccountByKv } from '../deploy/account-resolve'
 import { checkTokenPermissions, renderTokenCheck } from '../deploy/token-check'
+import { readPagesCustomDomain } from '../deploy/pages-deploy'
 
 /** 构造子命令参数对象（避免拼接字符串再解析）。 */
 function makeArgs(flags: Record<string, string | boolean>): ParsedArgs {
@@ -109,18 +110,6 @@ export async function menuDeploy(mode: 'fresh' | 'update'): Promise<void> {
     allowEmpty: true,
   })
 
-  if (mode === 'fresh') {
-    const ok = await confirm('确认开始全新部署？将创建新的 Pages 项目', true)
-    if (!ok) {
-      status('info', '已取消')
-      return
-    }
-  }
-
-  process.stdout.write('\n')
-  status('info', '开始部署…')
-  process.stdout.write('\n')
-
   const flags: Record<string, string | boolean> = {
     token,
     yes: true,
@@ -128,7 +117,42 @@ export async function menuDeploy(mode: 'fresh' | 'update'): Promise<void> {
     // ⚠️ 账号与 KV 来自同一份配置 → 不会错配。
     account: accountId,
   }
-  if (mode === 'fresh') flags['new-kv'] = true
+
+  if (mode === 'fresh') {
+    const plane = await select('数据面部署形态', [
+      { label: 'Pages（默认）', value: 'pages', hint: '自定义域名可选' },
+      { label: 'Workers', value: 'workers', hint: '必须填自定义域名，工具会真实绑定' },
+    ])
+    if (!plane) {
+      status('info', '已取消')
+      return
+    }
+    flags['data-plane'] = plane
+    if (plane === 'workers') {
+      // Workers 没有自定义域名 = 节点全部不可用，必须拦住。
+      let host = ''
+      while (!host) {
+        host = (await ask('数据面自定义域名（必填，如 w.example.com）')).trim()
+        if (!host) status('warn', 'Workers 模式必须填写自定义域名（workers.dev 会被平台阻断）')
+      }
+      flags['data-host'] = host
+    } else {
+      const host = (
+        await ask('数据面自定义域名（可选，留空用 <project>.pages.dev）', { allowEmpty: true })
+      ).trim()
+      if (host) flags['data-host'] = host
+    }
+    const ok = await confirm('确认开始全新部署？将创建新的项目 / Worker', true)
+    if (!ok) {
+      status('info', '已取消')
+      return
+    }
+    flags['new-kv'] = true
+  }
+
+  process.stdout.write('\n')
+  status('info', '开始部署…')
+  process.stdout.write('\n')
   if (panelPassword) flags['panel-password'] = panelPassword
   if (cfg.kvNamespaceId && mode === 'update') flags['kv'] = cfg.kvNamespaceId
 
@@ -172,7 +196,12 @@ export async function menuChangePassword(): Promise<void> {
       controlSubdomain?: string
       credentials?: { panelPassword?: string; panelPath?: string }
     }
-    const host = (manifest.controlSubdomain ?? '').trim()
+    // 面板地址优先用控制面项目实际绑定的自定义域名：pages.dev 在部分网络
+    // 会被阻断，显示 pages.dev 会误导用户（与桌面版同口径）。
+    const customHost = manifest.controlProject
+      ? await readPagesCustomDomain(client, cfg.accountId, manifest.controlProject)
+      : ''
+    const host = customHost || (manifest.controlSubdomain ?? '').trim()
 
     process.stdout.write('\n')
     box('当前面板', [

@@ -76,6 +76,12 @@ type fakeCF struct {
 		service  string
 		hostname string
 	}
+	// workerUploads 记录脚本上传次数（验证 pending 重跑不重复上传）
+	workerUploads int
+	// workerDomainOps 记录域名绑定 / 解绑操作（按顺序）
+	workerDomainOps []string
+	// pagesDomains 是 Pages 项目已绑定的自定义域名（project → host）
+	pagesDomains map[string]string
 }
 
 func newFakeCF() *fakeCF {
@@ -88,6 +94,7 @@ func newFakeCF() *fakeCF {
 		existingProject:   map[string]bool{},
 		subdomainOf:       map[string]string{},
 		subdomainSwitches: map[string]map[string]bool{},
+		pagesDomains:      map[string]string{},
 	}
 }
 
@@ -203,9 +210,12 @@ func (f *fakeCF) handler(t *testing.T) http.HandlerFunc {
 				seg := strings.Split(path, "/pages/projects/")
 				rest := seg[len(seg)-1]
 				if r.Method == http.MethodGet {
-					ok([]map[string]any{
-						{"name": "cf.example.com", "status": "active"},
-					})
+					proj := strings.Split(rest, "/")[0]
+					out := []map[string]any{}
+					if host := f.pagesDomains[proj]; host != "" {
+						out = append(out, map[string]any{"name": host, "status": "active"})
+					}
+					ok(out)
 					return
 				}
 				if r.Method == http.MethodDelete {
@@ -297,6 +307,15 @@ func (f *fakeCF) handler(t *testing.T) http.HandlerFunc {
 			}
 		}
 
+		// ---- Zone（域名归属匹配） ----
+		if strings.HasSuffix(path, "/zones") && r.Method == http.MethodGet {
+			ok([]map[string]any{
+				{"id": "zone-example", "name": "example.com", "status": "active"},
+				{"id": "zone-dpdns", "name": "dongyao.dpdns.org", "status": "active"},
+			})
+			return
+		}
+
 		// ---- Workers 数据面 ----
 		//
 		// 记录 workers.dev 的生产/预览开关与自定义域名绑定，
@@ -321,14 +340,49 @@ func (f *fakeCF) handler(t *testing.T) http.HandlerFunc {
 				out := make([]map[string]any, 0, len(f.workerDomains))
 				for _, d := range f.workerDomains {
 					out = append(out, map[string]any{
-						"id": d.service, "hostname": d.hostname, "service": d.service, "enabled": true,
+						"id": d.hostname, "hostname": d.hostname, "service": d.service, "enabled": true,
 					})
 				}
 				ok(out)
 				return
 			}
+			// 绑定自定义域名（PUT /accounts/{id}/workers/domains）
+			if strings.HasSuffix(path, "/workers/domains") && r.Method == http.MethodPut {
+				var body map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				host := body["hostname"]
+				service := body["service"]
+				for _, d := range f.workerDomains {
+					if d.hostname == host {
+						fail(http.StatusConflict, "A worker with this route already exists")
+						return
+					}
+				}
+				f.workerDomains = append(f.workerDomains, struct {
+					service  string
+					hostname string
+				}{service, host})
+				f.workerDomainOps = append(f.workerDomainOps, "attach:"+service+":"+host)
+				ok(map[string]any{"id": host, "hostname": host, "service": service, "enabled": true})
+				return
+			}
+			// 解绑自定义域名（DELETE /workers/domains/{id}，测试里 id 就是 hostname）
+			if strings.Contains(path, "/workers/domains/") && r.Method == http.MethodDelete {
+				host := path[strings.LastIndex(path, "/")+1:]
+				kept := f.workerDomains[:0]
+				for _, d := range f.workerDomains {
+					if d.hostname != host {
+						kept = append(kept, d)
+					}
+				}
+				f.workerDomains = kept
+				f.workerDomainOps = append(f.workerDomainOps, "detach:"+host)
+				ok(map[string]any{})
+				return
+			}
 			// 上传脚本
 			if strings.Contains(path, "/workers/scripts/") && (r.Method == http.MethodPut || r.Method == http.MethodPost) {
+				f.workerUploads++
 				ok(map[string]any{"id": "wid", "etag": "e"})
 				return
 			}
@@ -396,6 +450,34 @@ func TestFirstDeploy(t *testing.T) {
 	}
 	if !strings.HasPrefix(res.WSPath, "/") {
 		t.Errorf("WS 路径应带前导斜杠，实际 %q", res.WSPath)
+	}
+}
+
+// Pages 生产域名（pages.dev）绝不能当成自定义节点域名。
+//
+// 「检查部署状态」在没有自定义域名时会返回项目的 pages.dev，界面旧版本会把它
+// 回填进「节点域名」输入框；更新部署再拿它做 Zone 预检就必然失败。
+func TestPagesDeployDropsProductionHostInput(t *testing.T) {
+	f := newFakeCF()
+	d, _ := newTestDeployer(t, f, func(o *Options) {
+		o.DataHost = "mydata.pages.dev"
+	})
+
+	res, err := d.Run(context.Background())
+	if err != nil {
+		t.Fatalf("pages.dev 不应阻断 Pages 部署：%v", err)
+	}
+	if !res.Success {
+		t.Fatalf("Pages 部署应成功，实际 phase=%q warnings=%v", res.Phase, res.Warnings)
+	}
+	if res.DataHost != "" {
+		t.Errorf("pages.dev 不能作为生效的节点域名，实际 %q", res.DataHost)
+	}
+	for _, op := range f.domainOps {
+		if strings.HasPrefix(op, "bind:") {
+			t.Errorf("pages.dev 不应触发自定义域名绑定，实际操作：%v", f.domainOps)
+			break
+		}
 	}
 }
 
@@ -1066,7 +1148,9 @@ func TestDeploySucceedsOnPreferredName(t *testing.T) {
 //	绑新域名 → 删旧项目」这套迁移。换名机制取消后，更新部署是**原地**的，
 //	域名跟着项目走，什么都不用迁 —— 也就少了一堆可能失败的操作。
 func TestDeployKeepsProjectNameAndDomain(t *testing.T) {
+	withReadyDomain(t)
 	f := newFakeCF()
+	f.pagesDomains["olddata"] = "cf.example.com"
 	f.kvSeed["CFP_DEPLOY_MANIFEST"] = `{
 		"v": 1,
 		"kvNamespaceId": "kv1",
@@ -1083,7 +1167,7 @@ func TestDeployKeepsProjectNameAndDomain(t *testing.T) {
 	d, _ := newTestDeployer(t, f, func(o *Options) {
 		o.ControlProject = "mycontrol"
 		o.DataProject = "olddata"
-		o.LocalBuild = "new-build"
+		o.LocalBuild = "test-build"
 		o.WaitTimeout = 2 * time.Second
 		o.WaitInterval = 10 * time.Millisecond
 	})
@@ -1108,6 +1192,49 @@ func TestDeployKeepsProjectNameAndDomain(t *testing.T) {
 	for _, op := range f.domainOps {
 		if op == "delete:olddata" {
 			t.Errorf("旧项目不该被删除，实际操作：%v", f.domainOps)
+			break
+		}
+	}
+}
+
+// Pages 更新时，节点域名可能来自另一个账号的 CNAME 绑定；
+// 已绑定在当前项目上的域名不能被 Zone 预检拒掉。
+func TestDeployReusesExistingPagesDomainOutsideZone(t *testing.T) {
+	withReadyDomain(t)
+	f := newFakeCF()
+	f.pagesDomains["olddata"] = "data.insidew.ccwu.cc"
+	f.kvSeed["CFP_DEPLOY_MANIFEST"] = `{
+"v": 1,
+"kvNamespaceId": "kv1",
+"controlProject": "mycontrol",
+"dataProject": "olddata",
+"controlSubdomain": "mycontrol.pages.dev",
+"dataSubdomain": "olddata.pages.dev",
+"dataCustomDomain": "data.insidew.ccwu.cc",
+"build": "old-build",
+"at": "2026-10-20T00:00:00.000Z",
+"credentials": {"uuid":"u","wsPath":"/ws","panelPath":"p","panelPassword":"pw","trojanPassword":"tp"}
+}`
+
+	d, _ := newTestDeployer(t, f, func(o *Options) {
+		o.ControlProject = "mycontrol"
+		o.DataProject = "olddata"
+		o.DataHost = "data.insidew.ccwu.cc"
+		o.LocalBuild = "test-build"
+		o.WaitTimeout = 2 * time.Second
+		o.WaitInterval = 10 * time.Millisecond
+	})
+
+	res, err := d.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.DataHost != "data.insidew.ccwu.cc" {
+		t.Fatalf("应复用已有域名，实际 %q", res.DataHost)
+	}
+	for _, op := range f.domainOps {
+		if strings.HasPrefix(op, "bind:") || strings.HasPrefix(op, "unbind:") {
+			t.Errorf("复用已有绑定不应重新绑定域名，实际操作：%v", f.domainOps)
 			break
 		}
 	}
@@ -1194,6 +1321,95 @@ func TestUpdateKeepsCredentials(t *testing.T) {
 	_ = json.Unmarshal([]byte(f.kvWrites["CONFIG"]), &cfg)
 	if cfg["uuid"] != "KEEP-UUID" {
 		t.Errorf("CONFIG 里的 uuid 应为沿用值，实际 %v", cfg["uuid"])
+	}
+}
+
+// 改面板密码：即使版本没变，也必须重新写控制面环境变量。
+//
+// 密码只存在 Pages 的加密环境变量 PANEL_PASSWORD 里，KV 里的 ADMIN_PW_HASH
+// 由 Worker 冷启动时派生。SkipSameVersion 一旦生效，PATCH 不会发生，
+// 界面却会显示「已更新」，用户下次登录仍然只有旧密码。
+func TestUpdateAppliesNewPanelPassword(t *testing.T) {
+	f := newFakeCF()
+	f.kvSeed[ManifestKey] = `{
+		"v": 1,
+		"controlProject": "mycontrol",
+		"dataProject": "mydata",
+		"controlSubdomain": "mycontrol.pages.dev",
+		"dataSubdomain": "mydata.pages.dev",
+		"build": "old-build",
+		"at": "2026-10-20T00:00:00.000Z",
+		"credentials": {"uuid":"KEEP-UUID","wsPath":"/keep-ws","panelPath":"keep-panel","panelPassword":"KEEP-PW","trojanPassword":"KEEP-TP"}
+	}`
+	f.kvSeed[ConfigKey] = `{"uuid":"KEEP-UUID","wsPath":"/keep-ws","panelPassword":"KEEP-PW","enableTrojan":false,"enableXhttp":true}`
+
+	d, _ := newTestDeployer(t, f, func(o *Options) {
+		o.Mode = "update"
+		o.KeepCredentials = true
+		// 故意与清单同版本：改密码可能不伴随内核升级。
+		o.SkipSameVersion = false
+		o.PanelPassword = "NEW-PW-123"
+		o.LocalBuild = "old-build"
+		o.EnableTrojan = false
+		o.EnableXHTTP = true
+		o.WaitTimeout = 2 * time.Second
+		o.WaitInterval = 10 * time.Millisecond
+	})
+
+	res, err := d.Run(context.Background())
+	if err != nil {
+		t.Fatalf("部署失败：%v", err)
+	}
+	if !res.Success {
+		t.Fatalf("部署应成功，实际 phase=%q warnings=%v", res.Phase, res.Warnings)
+	}
+	if res.PanelPassword != "NEW-PW-123" {
+		t.Errorf("生效密码应为新值，实际 %q", res.PanelPassword)
+	}
+	if len(f.deployOrder) != 2 {
+		t.Fatalf("即使同版本也应重新部署两个项目，实际 %v", f.deployOrder)
+	}
+
+	// 控制面 PATCH 必须带新密码，且类型仍是加密变量。
+	found := false
+	for _, body := range f.patchBodies {
+		dc, _ := body["deployment_configs"].(map[string]any)
+		prod, _ := dc["production"].(map[string]any)
+		env, _ := prod["env_vars"].(map[string]any)
+		pv, has := env["PANEL_PASSWORD"].(map[string]any)
+		if !has {
+			continue
+		}
+		found = true
+		if pv["value"] != "NEW-PW-123" {
+			t.Errorf("PANEL_PASSWORD 应为新密码，实际 %v", pv["value"])
+		}
+		if pv["type"] != "secret_text" {
+			t.Errorf("PANEL_PASSWORD 必须保持 secret_text，实际 %v", pv["type"])
+		}
+	}
+	if !found {
+		t.Fatal("控制面 PATCH 没有写入 PANEL_PASSWORD")
+	}
+
+	// 清单与 CONFIG 必须同步：否则下一次更新部署会拿旧密码覆盖回去。
+	var m Manifest
+	if err := json.Unmarshal([]byte(f.kvWrites[ManifestKey]), &m); err != nil {
+		t.Fatalf("清单不是合法 JSON：%v", err)
+	}
+	if m.Credentials.PanelPassword != "NEW-PW-123" {
+		t.Errorf("清单里的面板密码应为新值，实际 %q", m.Credentials.PanelPassword)
+	}
+	if m.Credentials.UUID != "KEEP-UUID" {
+		t.Errorf("改密码不应更换 UUID，实际 %q", m.Credentials.UUID)
+	}
+	var cfg map[string]any
+	_ = json.Unmarshal([]byte(f.kvWrites[ConfigKey]), &cfg)
+	if cfg["uuid"] != "KEEP-UUID" {
+		t.Errorf("CONFIG 里的 uuid 应为沿用值，实际 %v", cfg["uuid"])
+	}
+	if cfg["enableTrojan"] != false {
+		t.Errorf("改密码不应打开用户关掉的 Trojan，实际 %v", cfg["enableTrojan"])
 	}
 }
 

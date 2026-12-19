@@ -5,6 +5,7 @@ import type { Env, UserConfig, ProxyMode
 } from './types'
 import { randomUuid } from './util'
 import { parsePinnedHosts } from './outbound/pinned'
+import { normalizeClientFingerprint, normalizeNat64 } from './config-values'
 import type { Store } from './store'
 import { KvStore } from './store'
 
@@ -96,7 +97,13 @@ export const DEFAULT_CONFIG: UserConfig = {
   pinnedHosts: '',
   useBuiltinRelay: true,
   enableTrojan: true,
-  enableXhttp: true,
+  xhttpMode: 'packet-up',
+  // XHTTP 出厂关闭（2026-11-29 真机）：XHTTP 入站没有「假活 → 换反代入口」兜底
+  // （那套只在 protocols/websocket-self.ts 里有）。YouTube / Google 443 在部分
+  // 边缘 colo 上 `connect()` 成功却零下行，XHTTP 节点接上就静默挂着 ——
+  // 真机表现为「页面能出、评论区一直转圈」。WS 形态有兜底可以自愈。
+  // 需要 XHTTP 的用户仍可在面板显式打开（或 ENABLE_XHTTP=true）。
+  enableXhttp: false,
   subDomain: '',
   subProtocol: 'vless',
   subTransport: 'ws',
@@ -175,6 +182,11 @@ export function normalizeUdpDns(value: string): 'off' | 'doh' {
   return value.trim().toLowerCase() === 'doh' ? 'doh' : 'off'
 }
 
+/** 归一化 XHTTP 订阅模式；读不懂一律 `packet-up`（兼容性最强） */
+export function normalizeXhttpMode(value: string): 'packet-up' | 'stream-one' {
+  return value.trim().toLowerCase() === 'stream-one' ? 'stream-one' : 'packet-up'
+}
+
 function text(value: unknown, fallback: string): string {
   if (value === undefined || value === null) return fallback
   return String(value)
@@ -213,7 +225,7 @@ export function configFromEnv(env: Env): UserConfig {
     socks5: text(env.SOCKS5, ''),
     httpProxy: text(env.HTTP_PROXY, ''),
     proxyMode: normalizeProxyMode(text(env.PROXY_MODE, '')),
-    nat64: text(env.NAT64, ''),
+    nat64: normalizeNat64(text(env.NAT64, '')),
     concurrentDial: bool(env.TCP_CONCURRENT_DIAL, true),
     dataBudgetMB: num(env.DATA_BUDGET_MB, DEFAULT_CONFIG.dataBudgetMB),
     dialConnectMs: num(env.DIAL_CONNECT_MS, DEFAULT_CONFIG.dialConnectMs),
@@ -228,13 +240,17 @@ export function configFromEnv(env: Env): UserConfig {
     useBuiltinRelay: bool(env.USE_BUILTIN_RELAY, DEFAULT_CONFIG.useBuiltinRelay),
     enableTrojan: bool(env.ENABLE_TROJAN ?? env.TROJAN, DEFAULT_CONFIG.enableTrojan),
     enableXhttp: bool(env.ENABLE_XHTTP ?? env.XHTTP, DEFAULT_CONFIG.enableXhttp),
+    xhttpMode: normalizeXhttpMode(text(env.XHTTP_MODE, DEFAULT_CONFIG.xhttpMode)),
     subDomain: '',
     subProtocol: 'both',
     subTransport: 'both',
     subVariants: text(env.SUB_VARIANTS, DEFAULT_CONFIG.subVariants),
     subName: text(env.SUB_NAME, DEFAULT_CONFIG.subName).trim() || DEFAULT_CONFIG.subName,
     subPorts: text(env.SUB_PORTS, DEFAULT_CONFIG.subPorts),
-    clientFingerprint: DEFAULT_CONFIG.clientFingerprint,
+    clientFingerprint: normalizeClientFingerprint(
+    text(env.CLIENT_FINGERPRINT, '').trim() || DEFAULT_CONFIG.clientFingerprint,
+    DEFAULT_CONFIG.clientFingerprint
+  ),
     ech: bool(env.ECH, DEFAULT_CONFIG.ech),
     echHost: text(env.ECH_HOST, DEFAULT_CONFIG.echHost),
     echDns: text(env.ECH_DNS, DEFAULT_CONFIG.echDns),
@@ -339,7 +355,6 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
       key === 'maxNodes' ||
       key === 'officialCount' ||
       key === 'domainCount' ||
-      key === 'dataBudgetMB' ||
       key === 'subTokenTtlDays'
     ) {
       ;(merged as unknown as Record<string, number>)[key] = num(value, 0)
@@ -376,6 +391,15 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
       key === 'unlockProbe'
     ) {
       ;(merged as unknown as Record<string, boolean>)[key] = bool(value, false)
+    } else if (key === 'dataBudgetMB') {
+      // 留空 → 出厂 512；只有显式填 0 才表示「不限制」。
+      // 早前走 num(value, 0)：Number('') 得 0，用户清空输入框点保存
+      // 就静默关掉了单连接熔断，与面板「默认 512」的语义相反。
+      ;(merged as unknown as Record<string, number>)[key] = clampNum(value, DEFAULT_CONFIG.dataBudgetMB, 0, 102400)
+    } else if (key === 'nat64') {
+      ;(merged as unknown as Record<string, string>)[key] = normalizeNat64(value)
+    } else if (key === 'clientFingerprint') {
+      ;(merged as unknown as Record<string, string>)[key] = normalizeClientFingerprint(value, DEFAULT_CONFIG.clientFingerprint)
     } else if (key === 'proxyMode') {
       ;(merged as unknown as Record<string, string>)[key] = normalizeProxyMode(String(value))
     } else if (key === 'subProtocol') {
@@ -384,6 +408,8 @@ export function mergeConfig(base: UserConfig, override: Partial<UserConfig>): Us
     } else if (key === 'subTransport') {
       const v = String(value)
       ;(merged as unknown as Record<string, string>)[key] = v === 'ws' || v === 'xhttp' || v === 'both' ? v : 'both'
+    } else if (key === 'xhttpMode') {
+      ;(merged as unknown as Record<string, string>)[key] = normalizeXhttpMode(String(value))
     } else if (key === 'subToken') {
       ;(merged as unknown as Record<string, string>)[key] = normalizeSubTokenMode(String(value))
     } else if (key === 'pinnedHosts') {

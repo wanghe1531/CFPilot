@@ -35,8 +35,27 @@ import {
   TargetRejectedError,
 } from './proxy-health'
 import { isIpv4 } from '../protocols/address'
+import { canSwitchToBuiltinRelay, prefersDirectOutbound } from '../protocols/relay-guard'
 import { resolveEndpointIps } from './doh'
-import { collectRelayEndpoints, RELAY_BATCH_SIZE, stableRelayIndex, type RelayPoolOptions } from './relay'
+import {
+  collectRelayEndpoints,
+  orderRelayCandidatesFor,
+  RELAY_BATCH_SIZE,
+  type RelayPoolOptions,
+} from './relay'
+import {
+  clearRelaySuccessMemory,
+  confirmRelaySuccess,
+  endpointKey,
+  isEndpointCooled,
+  penalizeRelayEndpoint,
+  recordEndpointFailure,
+  recordEndpointSuccess,
+  relayEntryFromEndpoint,
+  relaySuccessFor,
+  rememberRelaySuccess,
+  sortByEndpointHealth,
+} from './endpoint-health'
 import {
   clearRelaySuccessMemory,
   confirmRelaySuccess,
@@ -139,6 +158,15 @@ export interface DialOptions {
    * 被单拨 —— 用于固定实测最快的入口（如 cloudflare.com）。
    */
   pinnedRelays?: Array<{ ip: string; port: number }>
+  /**
+   * 该目标域名是否禁止「自动改走反代入口」（`pinnedHosts` 的 `域名=noredial`）。
+   *
+   * 初始建连失败后的反代池兜底与连上后的假活重拨共用这条策略：
+   * 用户明确禁止时只报错，绝不静默换出口。
+   */
+  noRedial?: boolean
+  /** 激进模式（`config.aggressiveRedial`）：放开初始兜底与重拨的端口 / noredial 限制 */
+  aggressiveRedial?: boolean
   /**
    * 是否允许自动做 DoH 解析以获得优选 IP 候选。
    *
@@ -1014,8 +1042,11 @@ export async function dial(options: DialOptions): Promise<DialResult> {
   //   - 否则 → 完全不解析，等 primary 全失败后再分批解析（正常路径零开销）
   //
   // 反代与 CF 网段目标的竞速策略见下面注释。
-  let relay = [...(options.relay ?? [])]
-  const relayNeeded = resolvedAllCf || targetIsCfIp
+  // Google 自有域名一律直连（见 `prefersDirectOutbound`）：反代出口会让会话判定失败，
+  // 连预解析备用都不要做，省掉一条与可用通路无关的 DoH。
+  const relayForbidden = prefersDirectOutbound(options.hostname)
+  let relay = relayForbidden ? [] : [...(options.relay ?? [])]
+  const relayNeeded = !relayForbidden && (resolvedAllCf || targetIsCfIp)
   if (relayNeeded && options.relayPool) {
     relay = await collectRelay(relay, { ...options.relayPool, deadline })
   }
@@ -1361,6 +1392,25 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     }
   }
 
+  /**
+   * 初始建连阶段「直连失败 → 反代入口」的兜底。
+   *
+   * 这里传 userProxyConfigured: false 是刻意的：此时用户配置的代理还没试过，
+   * 不能因为「配了代理」就把反代入口这条路提前关掉。走完代理仍全部失败
+   * 之后的重拨由 dialRelay 内部逻辑负责，与这里不是同一层。
+   */
+  const dialRelayFallback = async (): Promise<DialResult | null> =>
+    canSwitchToBuiltinRelay({
+      via: 'direct',
+      port: options.port,
+      userProxyConfigured: false,
+      noRedial: options.noRedial,
+      aggressive: options.aggressiveRedial,
+      hostname: options.hostname,
+    }).allowed
+      ? await dialRelay()
+      : null
+
   /** 降权候选（CF 网段）：顺序尝试 */
   const dialFallback = async (): Promise<DialResult | null> => {
     for (const candidate of fallback) {
@@ -1382,7 +1432,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     try {
       return await dialDirectGroup()
     } catch (err) {
-      const viaRelay = await dialRelay()
+      const viaRelay = await dialRelayFallback()
       if (viaRelay) return viaRelay
       const viaFallback = await dialFallback()
       if (viaFallback) return viaFallback
@@ -1412,7 +1462,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     try {
       return await dialProxyChain()
     } catch (err) {
-      const viaRelay = await dialRelay()
+      const viaRelay = await dialRelayFallback()
       if (viaRelay) return viaRelay
       const viaFallback = await dialFallback()
       if (viaFallback) return viaFallback
@@ -1435,7 +1485,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
           /* 继续往下 */
         }
       }
-      const viaRelay = await dialRelay()
+      const viaRelay = await dialRelayFallback()
       if (viaRelay) return viaRelay
       const viaFallback = await dialFallback()
       if (viaFallback) return viaFallback
@@ -1454,7 +1504,7 @@ export async function dial(options: DialOptions): Promise<DialResult> {
     } catch {
       /* 继续往下 */
     }
-    const viaRelay = await dialRelay()
+    const viaRelay = await dialRelayFallback()
     if (viaRelay) return viaRelay
     const viaFallback = await dialFallback()
     if (viaFallback) return viaFallback

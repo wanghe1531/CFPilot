@@ -265,7 +265,12 @@ func (s *Server) runQuickScanFor(ctx context.Context, profile *store.Profile, on
 		if limit <= 0 {
 			limit = scan.PoolSampleLimit
 		}
-		ps := scan.SampleFromPool(scan.ParsePool(scan.ReadPoolRaw()), limit, 443)
+		// 池里有分运营商的源：设置里填了运营商就先取同运营商 + 通用的条目。
+		isp := normalizeExperimental(s.Settings().Experimental).ISP
+		if isp == "other" {
+			isp = ""
+		}
+		ps := scan.SampleFromPoolIsp(scan.ParsePool(scan.ReadPoolRaw()), limit, 443, isp)
 		if len(ps.Candidates) > 0 {
 			candidates = ps.Candidates
 			sampledKeys = ps.Keys
@@ -361,6 +366,9 @@ func (s *Server) runQuickScanFor(ctx context.Context, profile *store.Profile, on
 	reportQuickScanProgress(onProgress, scan.Progress{Stage: "push", Message: "正在回填面板"})
 
 	tok := scan.FetchScannerToken(scanCtx, panelHost, panelPassword, 25*time.Second)
+	if tok.Proxy != "" {
+		s.logf("面板登录经代理：" + tok.Proxy)
+	}
 	if !tok.OK {
 		return QuickScanResult{OK: false, Error: "获取面板令牌失败：" + tok.Error}
 	}
